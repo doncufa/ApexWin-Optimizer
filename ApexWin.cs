@@ -2145,7 +2145,7 @@ namespace ApexWin
         public string Title, Tip;
         public Action<Action<string>> Run;
         public Func<bool> Check;
-        public bool BlockModded, BlockNotebook, DefaultOn;
+        public bool BlockModded, BlockNotebook, DefaultOn, Applied;
         public CheckBox Box;
     }
 
@@ -2162,7 +2162,7 @@ namespace ApexWin
             l.Add(T(3, "Desactivar Xbox Game Bar, Game DVR y capturas en segundo plano", "No afecta a los juegos ni a Xbox/Game Pass.", GameBar,
                 delegate { return RegTool.ReadDword(HKCU, @"System\GameConfigStore", "GameDVR_Enabled", 1) == 0 && RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 1) == 0; }, false, false, true));
             l.Add(T(4, "Desactivar Widgets, Copilot, Bing en Inicio y sugerencias/anuncios", "Directivas de usuario; reversible.", Widgets,
-                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 1) == 0 && RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 1) == 0; }, false, false, true));
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 1) == 0 && RegTool.ReadDword(HKCU, @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 0) == 1; }, false, false, true));
             l.Add(T(5, "Servicios no esenciales en modo Manual (sin tocar Defender / TPM / VBS / anticheats)", "Solo pasa de Automático a Manual; nunca borra ni deshabilita críticos.", Services,
                 CheckServices, true, false, true));
             l.Add(T(6, "Efectos visuales para máximo rendimiento (manteniendo fuentes legibles)", "Mantiene el suavizado ClearType y las miniaturas.", Visual,
@@ -2249,13 +2249,13 @@ namespace ApexWin
                 try { RegTool.Dword(HKCU, adv, k, 0); }
                 catch { log("   (Windows protege " + k + ", se aplica por directiva)"); }
             }
-            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0);
-            RegTool.Dword(HKCU, @"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot", 1);
-            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot", 1);
-            RegTool.Dword(HKCU, @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 1);
-            RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0);
-            RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Search", "CortanaConsent", 0);
-            RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0);
+            try { RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0); } catch { log("   (Windows protege AllowNewsAndInterests)"); }
+            try { RegTool.Dword(HKCU, @"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot", 1); } catch { }
+            try { RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot", 1); } catch { }
+            try { RegTool.Dword(HKCU, @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 1); } catch { }
+            try { RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0); } catch { }
+            try { RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Search", "CortanaConsent", 0); } catch { }
+            try { RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0); } catch { }
             string cdm = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
             string[] cd = {
                 "SubscribedContent-338387Enabled", "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled",
@@ -3310,8 +3310,10 @@ namespace ApexWin
                 if (t.Box == null || IsBlocked(t)) continue;
                 bool applied = false;
                 try { if (t.Check != null) applied = t.Check(); } catch { }
+                t.Applied = applied;
                 t.Box.Text = t.Num + ".  " + t.Title + (applied ? "   [✔ Aplicado]" : "   [Pendiente]");
                 t.Box.ForeColor = applied ? Color.FromArgb(110, 215, 150) : Ui.Txt;
+                if (applied) t.Box.Checked = false;
             }
         }
 
@@ -3443,8 +3445,8 @@ namespace ApexWin
             btnAll.Click += delegate
             {
                 bool anyOff = false;
-                foreach (Tweak t in tweaks) if (t.Box.Enabled && !t.Box.Checked) anyOff = true;
-                foreach (Tweak t in tweaks) if (t.Box.Enabled) t.Box.Checked = anyOff;
+                foreach (Tweak t in tweaks) if (t.Box.Enabled && !t.Applied && !t.Box.Checked) anyOff = true;
+                foreach (Tweak t in tweaks) if (t.Box.Enabled && !t.Applied) t.Box.Checked = anyOff;
             };
             return g;
         }
