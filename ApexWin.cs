@@ -11,6 +11,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -24,7 +25,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("ApexWin Optimizer & Launcher")]
 [assembly: AssemblyProduct("ApexWin")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace ApexWin
 {
@@ -48,6 +49,46 @@ namespace ApexWin
 
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         public struct SHQUERYRBINFO { public int cbSize; public long i64Size; public long i64NumItems; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+        public struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+        public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
@@ -155,6 +196,94 @@ namespace ApexWin
                     return k != null;
             }
             catch { return false; }
+        }
+    }
+
+    // ========================================================================
+    //  Auto-Updater desde GitHub Releases (doncufa/ApexWin-Optimizer)
+    // ========================================================================
+    class UpdateInfo
+    {
+        public string LatestTag = "";
+        public string DownloadUrl = "";
+        public bool HasUpdate;
+    }
+
+    static class Updater
+    {
+        public const string CurrentVersion = "1.6.0";
+        const string ApiUrl = "https://api.github.com/repos/doncufa/ApexWin-Optimizer/releases/latest";
+
+        public static UpdateInfo Check()
+        {
+            UpdateInfo info = new UpdateInfo();
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ApiUrl);
+                req.UserAgent = "ApexWin-Updater";
+                req.Timeout = 7000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    Match mTag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                    Match mUrl = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.exe)\"", RegexOptions.IgnoreCase);
+                    if (mTag.Success && mUrl.Success)
+                    {
+                        string tag = mTag.Groups[1].Value.Trim();
+                        info.LatestTag = tag;
+                        info.DownloadUrl = mUrl.Groups[1].Value.Trim();
+                        string cleanRemote = tag.TrimStart('v', 'V');
+                        Version vRemote, vLocal;
+                        if (Version.TryParse(cleanRemote, out vRemote) && Version.TryParse(CurrentVersion, out vLocal))
+                        {
+                            info.HasUpdate = (vRemote > vLocal);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return info;
+        }
+
+        public static void DownloadAndRestart(string downloadUrl)
+        {
+            Directory.CreateDirectory(Journal.Dir);
+            string tempExe = Path.Combine(Journal.Dir, "ApexWin_update.exe");
+            if (File.Exists(tempExe)) File.Delete(tempExe);
+
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "ApexWin-Updater");
+                wc.DownloadFile(downloadUrl, tempExe);
+            }
+
+            if (!File.Exists(tempExe) || new FileInfo(tempExe).Length < 30000)
+                throw new Exception("El archivo descargado está incompleto o corrupto.");
+
+            string currentExe = Application.ExecutablePath;
+            string batFile = Path.Combine(Journal.Dir, "apply_update.cmd");
+            int pid = Process.GetCurrentProcess().Id;
+
+            string[] script = {
+                "@echo off",
+                "timeout /t 1 /nobreak >nul",
+                "taskkill /F /PID " + pid + " >nul 2>&1",
+                "timeout /t 1 /nobreak >nul",
+                "copy /Y \"" + tempExe + "\" \"" + currentExe + "\" >nul",
+                "del /F /Q \"" + tempExe + "\" >nul 2>&1",
+                "start \"\" \"" + currentExe + "\"",
+                "del /F /Q \"%~f0\" >nul 2>&1"
+            };
+            File.WriteAllLines(batFile, script, Encoding.Default);
+
+            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + batFile + "\"");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            Process.Start(psi);
+            Environment.Exit(0);
         }
     }
 
@@ -349,7 +478,7 @@ namespace ApexWin
     }
 
     // ========================================================================
-    //  Detección de hardware y tipo de Windows
+    //  Detección de hardware y Auditoría Real de Cuellos de Botella
     // ========================================================================
     class HardwareInfo
     {
@@ -368,6 +497,14 @@ namespace ApexWin
             string sys = Modded ? Os + "  (MODIFICADO: " + ModName + ")" : Os + "  (estándar)";
             return "CPU: " + Cpu + "   |   GPU: " + Gpu + "   |   RAM: " + RamGb.ToString("0.#") + " GB   |   Equipo: " + eq + "   |   Sistema: " + sys;
         }
+    }
+
+    class AuditItem
+    {
+        public string Title;
+        public string Status;
+        public string Detail;
+        public bool IsWarning;
     }
 
     static class Hw
@@ -428,6 +565,147 @@ namespace ApexWin
             h.ModName = DetectMod();
             h.Ready = true;
             return h;
+        }
+
+        public static List<AuditItem> RunHardwareAudit(HardwareInfo hw)
+        {
+            List<AuditItem> list = new List<AuditItem>();
+
+            // 1. Auditoría de RAM (Velocidad XMP/DOCP y Cantidad de Módulos / Dual Channel)
+            try
+            {
+                int stickCount = 0;
+                uint minClock = 99999;
+                List<string> sticksDesc = new List<string>();
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT Capacity, Speed, ConfiguredClockSpeed FROM Win32_PhysicalMemory"))
+                {
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        stickCount++;
+                        ulong cap = Convert.ToUInt64(o["Capacity"]);
+                        uint spd = 0;
+                        try { spd = Convert.ToUInt32(o["ConfiguredClockSpeed"]); } catch { }
+                        if (spd == 0) { try { spd = Convert.ToUInt32(o["Speed"]); } catch { } }
+                        if (spd > 0 && spd < minClock) minClock = spd;
+                        double gb = Math.Round(cap / 1073741824.0, 1);
+                        sticksDesc.Add(gb + " GB @ " + spd + " MHz");
+                    }
+                }
+
+                AuditItem ramCh = new AuditItem();
+                ramCh.Title = "Configuración de Canales de Memoria RAM";
+                if (stickCount == 1)
+                {
+                    ramCh.IsWarning = true;
+                    ramCh.Status = "⚠ SINGLE CHANNEL (1 solo módulo detectado)";
+                    ramCh.Detail = "Tienes instalado 1 único módulo (" + sticksDesc[0] + "). El modo Single Channel reduce hasta un 20-30% los 1% Lows en juegos competitivos como CS2 o Valorant. Si agregas otro módulo idéntico activarás Dual Channel.";
+                }
+                else
+                {
+                    ramCh.IsWarning = false;
+                    ramCh.Status = "✔ MULTI-MÓDULO (" + stickCount + " módulos detectados)";
+                    ramCh.Detail = "Módulos instalados: " + string.Join(" + ", sticksDesc.ToArray()) + ". Asegúrate de que estén colocados en los slots A2 y B2 (slots 2 y 4 desde el CPU) para aprovechar Dual Channel.";
+                }
+                list.Add(ramCh);
+
+                AuditItem ramSpd = new AuditItem();
+                ramSpd.Title = "Velocidad de Reloj de RAM (Perfil XMP / DOCP)";
+                if (minClock == 2133 || minClock == 2400 || minClock == 2666)
+                {
+                    ramSpd.IsWarning = true;
+                    ramSpd.Status = "⚠ POSIBLE XMP / DOCP DESACTIVADO (" + minClock + " MHz)";
+                    ramSpd.Detail = "Tus memorias están corriendo a " + minClock + " MHz (frecuencia base JEDEC). Si tus memorias son de 3000/3200/3600 MHz, entra a la BIOS y activa el perfil XMP / D.O.C.P. (y fija el FCLK a la mitad en procesadores Ryzen).";
+                }
+                else
+                {
+                    ramSpd.IsWarning = false;
+                    ramSpd.Status = "✔ FRECUENCIA ACTIVA (" + (minClock < 99999 ? minClock + " MHz" : "OK") + ")";
+                    ramSpd.Detail = "Las memorias están operando por encima de la velocidad base JEDEC. En procesadores Ryzen 3000/5000 verifica que el FCLK (Infinity Fabric) esté a la mitad exacta (" + (minClock / 2) + " MHz).";
+                }
+                list.Add(ramSpd);
+            }
+            catch { }
+
+            // 2. Auditoría de Tasa de Refresco del Monitor (Hz)
+            try
+            {
+                Native.DEVMODE dm = new Native.DEVMODE();
+                dm.dmSize = (short)Marshal.SizeOf(typeof(Native.DEVMODE));
+                int hz = 60;
+                int w = 0, h = 0;
+                if (Native.EnumDisplaySettings(null, -1, ref dm))
+                {
+                    hz = dm.dmDisplayFrequency;
+                    w = dm.dmPelsWidth;
+                    h = dm.dmPelsHeight;
+                }
+                AuditItem mon = new AuditItem();
+                mon.Title = "Tasa de Refresco del Monitor Principal (" + w + "x" + h + ")";
+                if (hz <= 60)
+                {
+                    mon.IsWarning = true;
+                    mon.Status = "⚠ MONITOR CONFIGURADO A " + hz + " Hz";
+                    mon.Detail = "Windows está enviando señal a " + hz + " Hz. Si tu monitor es de 120Hz, 144Hz, 165Hz o 180Hz+, estás viendo solo 60 cuadros reales por segundo. Ve a Configuración > Pantalla > Pantalla avanzada y sube los Hz al máximo.";
+                }
+                else
+                {
+                    mon.IsWarning = false;
+                    mon.Status = "✔ ALTA TASA DE REFRESCO ACTIVA (" + hz + " Hz)";
+                    mon.Detail = "El escritorio y los juegos en modo ventana sin bordes están aprovechando los " + hz + " Hz reales de tu pantalla.";
+                }
+                list.Add(mon);
+            }
+            catch { }
+
+            // 3. Auditoría de Plan de Energía Activo
+            try
+            {
+                int ec;
+                string plan = U.Run("powercfg.exe", "/getactivescheme", 6000, out ec).Trim();
+                AuditItem pwr = new AuditItem();
+                pwr.Title = "Plan de Energía de Windows";
+                bool isSaver = plan.IndexOf("a1841308-3541-4fab-bc81-f71556f20b4a", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               plan.IndexOf("Economizador", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               plan.IndexOf("Power saver", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isSaver)
+                {
+                    pwr.IsWarning = true;
+                    pwr.Status = "⚠ PLAN ECONOMIZADOR ACTIVO (Limita el CPU)";
+                    pwr.Detail = "El plan Economizador recorta la frecuencia máxima del procesador y destruye los FPS. Cámbialo a Equilibrado (en Ryzen) o Alto Rendimiento.";
+                }
+                else
+                {
+                    pwr.IsWarning = false;
+                    pwr.Status = "✔ PLAN DE ENERGÍA ADECUADO";
+                    pwr.Detail = plan.Length > 0 ? plan : "Plan de energía correcto detectado.";
+                }
+                list.Add(pwr);
+            }
+            catch { }
+
+            // 4. Auditoría de Virtualización / VBS (Memory Integrity)
+            try
+            {
+                int hvci = RegTool.ReadDword("HKLM", @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", 0);
+                AuditItem vbs = new AuditItem();
+                vbs.Title = "Aislamiento de Núcleo / Integridad de Memoria (HVCI)";
+                if (hvci == 1)
+                {
+                    vbs.IsWarning = true;
+                    vbs.Status = "⚠ INTEGRIDAD DE MEMORIA (HVCI) ACTIVADA";
+                    vbs.Detail = "La virtualización de seguridad de Windows (HVCI) está activa y puede restar entre un 5% y un 12% de rendimiento en juegos CPU-dependientes. Si usas la PC para gaming, puedes desactivarla en Seguridad de Windows > Seguridad del dispositivo > Aislamiento del núcleo.";
+                }
+                else
+                {
+                    vbs.IsWarning = false;
+                    vbs.Status = "✔ SIN PENALIZACIÓN POR HVCI";
+                    vbs.Detail = "La integridad de memoria basada en hipervisor no está frenando las llamadas al kernel.";
+                }
+                list.Add(vbs);
+            }
+            catch { }
+
+            return list;
         }
 
         static bool DetectNotebook()
@@ -1199,7 +1477,22 @@ namespace ApexWin
             string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), name + ".lnk");
             string exe = Application.ExecutablePath;
             string args = "/playcfg \"" + profileFile + "\"";
-            string icon = (g.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(g.Target)) ? g.Target : exe;
+
+            string icon = exe;
+            if (g.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(g.Target))
+                icon = g.Target;
+
+            if (g.Launcher == "Riot")
+            {
+                string sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                string valExe = Path.Combine(sysDrive, @"Riot Games\VALORANT\live\VALORANT.exe");
+                string lolExe = Path.Combine(sysDrive, @"Riot Games\League of Legends\LeagueClient.exe");
+                if (g.Name.IndexOf("VALORANT", StringComparison.OrdinalIgnoreCase) >= 0 && File.Exists(valExe))
+                    icon = valExe;
+                else if (g.Name.IndexOf("League", StringComparison.OrdinalIgnoreCase) >= 0 && File.Exists(lolExe))
+                    icon = lolExe;
+            }
+
             Shortcuts.Create(lnk, exe, args, Path.GetDirectoryName(exe), icon);
             return lnk;
         }
@@ -1513,7 +1806,7 @@ namespace ApexWin
     }
 
     // ========================================================================
-    //  MODO 1: Optimizaciones de Windows (con diario para revertir)
+    //  MODO 1: Optimizaciones de Windows + Apps + Steam/CS2 (con backup/revertir)
     // ========================================================================
     class Tweak
     {
@@ -1538,8 +1831,11 @@ namespace ApexWin
             l.Add(T(5, "Servicios no esenciales en modo Manual (sin tocar Defender / TPM / VBS / anticheats)", "Solo pasa de Automático a Manual; nunca borra ni deshabilita críticos.", Services, true, false, true));
             l.Add(T(6, "Efectos visuales para máximo rendimiento (manteniendo fuentes legibles)", "Mantiene el suavizado ClearType y las miniaturas.", Visual, false, false, true));
             l.Add(T(7, "Modo de Juego nativo + desactivar Network Throttling Index", "AutoGameMode activo y NetworkThrottlingIndex = FFFFFFFF.", GameMode, false, false, true));
-            l.Add(T(8, "(Opcional) Plan de energía Ultimate Performance", "Bloqueado en notebooks y en Windows modificados.", Ultimate, true, true, false));
-            l.Add(T(9, "(Opcional) Desactivar hibernación e Inicio rápido", "Bloqueado en notebooks y en Windows modificados.", Hibernate, true, true, false));
+            l.Add(T(8, "Optimizar Discord y Navegadores (apagar segundo plano al cerrar y aceleración HW en Discord)", "Edita settings.json de Discord (con backup) y políticas de Chrome/Edge/Brave.", AppTweaks, false, false, true));
+            l.Add(T(9, "Optimizar Steam y CS2 (parámetros -novid -high -rate 1000000 y apagar aceleración GPU web)", "Edita localconfig.vdf de Steam con backup automático (reversible).", SteamCs2Tweaks, false, false, true));
+            l.Add(T(10, "Desactivar MPO (Multi-Plane Overlay) para eliminar parpadeos y micro-tirones Alt+Tab", "Clave OverlayTestMode = 5 en DWM (reversible).", DisableMpo, false, false, false));
+            l.Add(T(11, "(Opcional) Plan de energía Ultimate Performance", "Bloqueado en notebooks y en Windows modificados.", Ultimate, true, true, false));
+            l.Add(T(12, "(Opcional) Desactivar hibernación e Inicio rápido", "Bloqueado en notebooks y en Windows modificados.", Hibernate, true, true, false));
             return l;
         }
 
@@ -1548,7 +1844,7 @@ namespace ApexWin
             Tweak t = new Tweak();
             t.Num = n; t.Title = title; t.Tip = tip; t.Run = run; t.DefaultOn = on;
             t.BlockModded = blockMod;
-            t.BlockNotebook = (n == 8 || n == 9) ? true : blockNb;
+            t.BlockNotebook = (n == 11 || n == 12) ? true : blockNb;
             return t;
         }
 
@@ -1650,6 +1946,101 @@ namespace ApexWin
             RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1);
             RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1);
             RegTool.Dword(HKLM, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", -1);
+        }
+
+        static void AppTweaks(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled", 0);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled", 0);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Edge", "StartupBoostEnabled", 0);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\BraveSoftware\Brave", "BackgroundModeEnabled", 0);
+            log("   Políticas de cierre real en segundo plano aplicadas a Chrome / Edge / Brave.");
+
+            string discCfg = Path.Combine(Cleaner.Roaming, @"discord\settings.json");
+            if (File.Exists(discCfg))
+            {
+                try
+                {
+                    Directory.CreateDirectory(Journal.Dir);
+                    File.Copy(discCfg, Path.Combine(Journal.Dir, "discord_settings.bak"), true);
+                    string json = File.ReadAllText(discCfg, Encoding.UTF8);
+
+                    if (json.Contains("\"ENABLE_HARDWARE_ACCELERATION\""))
+                        json = Regex.Replace(json, "\"ENABLE_HARDWARE_ACCELERATION\"\\s*:\\s*(true|false)", "\"ENABLE_HARDWARE_ACCELERATION\": false");
+                    else
+                        json = json.TrimEnd().TrimEnd('}') + ",\n  \"ENABLE_HARDWARE_ACCELERATION\": false\n}";
+
+                    if (json.Contains("\"MINIMIZE_TO_TRAY\""))
+                        json = Regex.Replace(json, "\"MINIMIZE_TO_TRAY\"\\s*:\\s*(true|false)", "\"MINIMIZE_TO_TRAY\": false");
+                    else
+                        json = json.TrimEnd().TrimEnd('}') + ",\n  \"MINIMIZE_TO_TRAY\": false\n}";
+
+                    File.WriteAllText(discCfg, json, Encoding.UTF8);
+                    log("   Discord optimizado (aceleración HW y bandeja desactivadas; backup guardado).");
+                }
+                catch (Exception ex) { log("   No se pudo editar Discord settings.json: " + ex.Message); }
+            }
+        }
+
+        static void SteamCs2Tweaks(Action<string> log)
+        {
+            // Desactivar aceleración de GPU web en registro de usuario de Steam
+            RegTool.Dword(HKCU, @"Software\Valve\Steam", "H264HWAccel", 0);
+            RegTool.Dword(HKCU, @"Software\Valve\Steam", "GPUAccelWebViewsV3", 0);
+            RegTool.Dword(HKCU, @"Software\Valve\Steam", "SmoothScrollWebViews", 0);
+
+            string steamPath = Games.SteamPath();
+            if (steamPath == null)
+            {
+                log("   Steam no detectado en el sistema (se omiten archivos .vdf).");
+                return;
+            }
+
+            string userData = Path.Combine(steamPath, "userdata");
+            if (!Directory.Exists(userData)) return;
+
+            Directory.CreateDirectory(Journal.Dir);
+            int count = 0;
+            foreach (string userDir in Directory.GetDirectories(userData))
+            {
+                string cfg = Path.Combine(userDir, @"config\localconfig.vdf");
+                if (!File.Exists(cfg)) continue;
+                try
+                {
+                    string uid = Path.GetFileName(userDir);
+                    File.Copy(cfg, Path.Combine(Journal.Dir, "steam_localconfig_" + uid + ".bak"), true);
+                    string text = File.ReadAllText(cfg, Encoding.UTF8);
+
+                    // Buscar bloque de CS2 ("730") y ajustar LaunchOptions
+                    int idx730 = text.IndexOf("\"730\"");
+                    if (idx730 >= 0)
+                    {
+                        int braceOpen = text.IndexOf('{', idx730);
+                        int braceClose = braceOpen > 0 ? text.IndexOf('}', braceOpen) : -1;
+                        if (braceOpen > 0 && braceClose > braceOpen)
+                        {
+                            string block = text.Substring(braceOpen, braceClose - braceOpen + 1);
+                            string newBlock;
+                            if (block.IndexOf("\"LaunchOptions\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                                newBlock = Regex.Replace(block, "\"LaunchOptions\"\\s+\"[^\"]*\"", "\"LaunchOptions\"\t\t\"-novid -high -rate 1000000\"");
+                            else
+                                newBlock = block.Insert(1, "\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid -high -rate 1000000\"");
+
+                            text = text.Remove(braceOpen, braceClose - braceOpen + 1).Insert(braceOpen, newBlock);
+                            File.WriteAllText(cfg, text, Encoding.UTF8);
+                            count++;
+                        }
+                    }
+                }
+                catch { }
+            }
+            log("   Steam optimizado: aceleración GPU web apagada y CS2 configurado (-novid -high -rate 1000000) en " + count + " perfil(es).");
+        }
+
+        static void DisableMpo(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5);
+            log("   MPO (Multi-Plane Overlay) desactivado. Reinicia para aplicar.");
         }
 
         static void Ultimate(Action<string> log)
@@ -1775,6 +2166,29 @@ namespace ApexWin
                 catch (Exception ex) { fail++; log("   error revirtiendo: " + ex.Message); }
             }
             foreach (string g in schemes) U.RunOk("powercfg.exe", "/delete " + g, 10000);
+
+            string discBak = Path.Combine(Journal.Dir, "discord_settings.bak");
+            string discCfg = Path.Combine(Cleaner.Roaming, @"discord\settings.json");
+            if (File.Exists(discBak) && Directory.Exists(Path.GetDirectoryName(discCfg)))
+            {
+                try { File.Copy(discBak, discCfg, true); File.Delete(discBak); ok++; } catch { }
+            }
+
+            string steamPath = Games.SteamPath();
+            if (steamPath != null && Directory.Exists(Journal.Dir))
+            {
+                foreach (string bak in Directory.GetFiles(Journal.Dir, "steam_localconfig_*.bak"))
+                {
+                    try
+                    {
+                        string uid = Path.GetFileNameWithoutExtension(bak).Replace("steam_localconfig_", "");
+                        string target = Path.Combine(steamPath, @"userdata\" + uid + @"\config\localconfig.vdf");
+                        if (File.Exists(target)) { File.Copy(bak, target, true); File.Delete(bak); ok++; }
+                    }
+                    catch { }
+                }
+            }
+
             try { File.Move(jp, Path.Combine(Journal.Dir, "revert_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".done")); } catch { }
             log("Reversión completada: " + ok + " cambio(s) restaurados, " + fail + " con error. Reinicia el equipo para terminar.");
         }
@@ -1986,14 +2400,18 @@ namespace ApexWin
         List<ProcEntry> entries = Config.Load();
         List<Tweak> tweaks = BaseOpt.Build();
 
-        Control[] pages = new Control[4];
-        Button[] nav = new Button[4];
+        Control[] pages = new Control[5];
+        Button[] nav = new Button[5];
         Label status, banner, lblRestore, lblReport;
         RichTextBox log1, log2, log3, log4;
+        Button btnUpdate;
+        UpdateInfo updateInfo;
         Button btnRestore, btnApply, btnRevert, btnAll;
         Button btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd;
         Button btnDaily, btnMonthly, btnRun;
-        Button btnBenchBefore, btnBenchAfter, btnBenchReset;
+        Button btnBenchBefore, btnBenchAfter, btnBenchCopy, btnBenchReset;
+        Button btnReAudit;
+        FlowLayoutPanel auditPanel;
         ComboBox cmbBenchSec;
         Label lblBeforeStats, lblAfterStats, lblDiffStats;
         RenderCanvas benchCanvas;
@@ -2009,17 +2427,17 @@ namespace ApexWin
         CheckBox[] ph = new CheckBox[6];
         CheckBox chkRelaunch;
         ToolTip tip = new ToolTip();
-        bool busy, restoreOk, warnShown, scanned, loadingList;
+        bool busy, restoreOk, warnShown, scanned, loadingList, audited;
         int current = 0;
 
         public MainForm()
         {
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "ApexWin Optimizer & Launcher";
+            Text = "ApexWin Optimizer & Launcher v" + Updater.CurrentVersion;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(1060, 750);
-            MinimumSize = new Size(940, 670);
+            ClientSize = new Size(1080, 760);
+            MinimumSize = new Size(960, 680);
             BackColor = Ui.Bg; ForeColor = Ui.Txt;
             Font = new Font("Segoe UI", 9.5f);
 
@@ -2033,34 +2451,43 @@ namespace ApexWin
             root.BackColor = Ui.Bg;
 
             TableLayoutPanel head = new TableLayoutPanel();
-            head.Dock = DockStyle.Fill; head.ColumnCount = 2; head.RowCount = 1; head.BackColor = Ui.Bg;
+            head.Dock = DockStyle.Fill; head.ColumnCount = 3; head.RowCount = 1; head.BackColor = Ui.Bg;
             head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
             head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
-            Label title = Ui.Lbl("APEXWIN  ·  Optimizer & Launcher", 15f, Ui.Txt, true);
+            Label title = Ui.Lbl("APEXWIN  ·  Optimizer & Launcher  v" + Updater.CurrentVersion, 14.5f, Ui.Txt, true);
             title.Dock = DockStyle.Fill; title.TextAlign = ContentAlignment.MiddleLeft; title.Padding = new Padding(14, 0, 0, 0);
+
+            btnUpdate = Ui.Btn("⬇ Actualizar", Ui.Green, 195);
+            btnUpdate.Visible = false;
+            btnUpdate.Margin = new Padding(0, 6, 8, 6);
+            btnUpdate.Click += delegate { PerformUpdate(); };
+
             bool admin = U.IsAdmin();
             Label adm = Ui.Lbl(admin ? "✔ Ejecutando como Administrador" : "✖ SIN permisos de Administrador", 9f, admin ? Color.FromArgb(90, 210, 140) : Color.FromArgb(240, 90, 90), true);
             adm.Dock = DockStyle.Fill; adm.TextAlign = ContentAlignment.MiddleRight; adm.Padding = new Padding(0, 0, 14, 0);
             head.Controls.Add(title, 0, 0);
-            head.Controls.Add(adm, 1, 0);
+            head.Controls.Add(btnUpdate, 1, 0);
+            head.Controls.Add(adm, 2, 0);
             root.Controls.Add(head, 0, 0);
 
             TableLayoutPanel navPanel = new TableLayoutPanel();
-            navPanel.Dock = DockStyle.Fill; navPanel.ColumnCount = 4; navPanel.RowCount = 1; navPanel.BackColor = Ui.Bg;
+            navPanel.Dock = DockStyle.Fill; navPanel.ColumnCount = 5; navPanel.RowCount = 1; navPanel.BackColor = Ui.Bg;
             navPanel.Padding = new Padding(14, 0, 14, 4);
-            for (int i = 0; i < 4; i++) navPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            for (int i = 0; i < 5; i++) navPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20f));
             string[] navText = {
-                "1  ·  Optimización Base",
-                "2  ·  Lanzador One-Shot",
-                "3  ·  Mantenimiento",
-                "4  ·  Mini-Test FPS"
+                "1 · Optimización Base",
+                "2 · Lanzador One-Shot",
+                "3 · Mantenimiento",
+                "4 · Mini-Test FPS",
+                "5 · Auditoría HW"
             };
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 5; i++)
             {
                 int idx = i;
                 Button b = new Button();
                 b.Text = navText[i]; b.Dock = DockStyle.Fill; b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderSize = 0;
-                b.ForeColor = Color.White; b.Font = new Font("Segoe UI", 10f, FontStyle.Bold); b.Cursor = Cursors.Hand;
+                b.ForeColor = Color.White; b.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); b.Cursor = Cursors.Hand;
                 b.Margin = new Padding(0, 0, 6, 0); b.UseVisualStyleBackColor = false;
                 b.Click += delegate { ShowPage(idx); };
                 nav[i] = b;
@@ -2070,7 +2497,7 @@ namespace ApexWin
 
             Panel content = new Panel();
             content.Dock = DockStyle.Fill; content.BackColor = Ui.Bg;
-            pages[0] = BuildPage1(); pages[1] = BuildPage2(); pages[2] = BuildPage3(); pages[3] = BuildPage4();
+            pages[0] = BuildPage1(); pages[1] = BuildPage2(); pages[2] = BuildPage3(); pages[3] = BuildPage4(); pages[4] = BuildPage5();
             foreach (Control c in pages) content.Controls.Add(c);
             root.Controls.Add(content, 0, 2);
 
@@ -2086,7 +2513,59 @@ namespace ApexWin
             ShowPage(0);
             RefreshButtons();
 
-            Shown += delegate { StartDetect(); };
+            Shown += delegate { StartDetect(); CheckUpdatesAsync(); };
+        }
+
+        void CheckUpdatesAsync()
+        {
+            Thread t = new Thread(delegate()
+            {
+                UpdateInfo inf = Updater.Check();
+                if (inf != null && inf.HasUpdate)
+                {
+                    try
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            updateInfo = inf;
+                            btnUpdate.Text = "⬇ Actualizar a " + inf.LatestTag;
+                            btnUpdate.Visible = true;
+                        });
+                    }
+                    catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void PerformUpdate()
+        {
+            if (updateInfo == null || !updateInfo.HasUpdate || busy) return;
+            if (MessageBox.Show(this, "Se descargará la versión " + updateInfo.LatestTag + " desde GitHub y ApexWin se reiniciará automáticamente.\n\n¿Actualizar ahora?",
+                "Actualización disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            btnUpdate.Enabled = false;
+            btnUpdate.Text = "Descargando...";
+            Thread t = new Thread(delegate()
+            {
+                try { Updater.DownloadAndRestart(updateInfo.DownloadUrl); }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            btnUpdate.Enabled = true;
+                            btnUpdate.Text = "⬇ Actualizar a " + updateInfo.LatestTag;
+                            MessageBox.Show(this, "No se pudo descargar la actualización: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        });
+                    }
+                    catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -2104,13 +2583,14 @@ namespace ApexWin
         void ShowPage(int i)
         {
             current = i;
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < 5; k++)
             {
                 pages[k].Visible = (k == i);
                 nav[k].BackColor = (k == i) ? Ui.Accent : Ui.Card;
             }
             if (i == 0) MaybeWarn();
             if (i == 1 && !scanned) StartScan();
+            if (i == 4 && !audited) RunAuditAsync();
         }
 
         void StartDetect()
@@ -2205,9 +2685,11 @@ namespace ApexWin
             btnRun.Enabled = !busy;
             if (btnBenchBefore != null) btnBenchBefore.Enabled = !busy;
             if (btnBenchAfter != null) btnBenchAfter.Enabled = !busy;
+            if (btnBenchCopy != null) btnBenchCopy.Enabled = !busy && (resBefore != null || resAfter != null);
             if (btnBenchReset != null) btnBenchReset.Enabled = !busy;
             if (cmbBenchSec != null) cmbBenchSec.Enabled = !busy;
-            foreach (Button b in new Button[] { btnRestore, btnApply, btnRevert, btnAll, btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDaily, btnMonthly, btnRun, btnBenchBefore, btnBenchAfter, btnBenchReset })
+            if (btnReAudit != null) btnReAudit.Enabled = !busy;
+            foreach (Button b in new Button[] { btnRestore, btnApply, btnRevert, btnAll, btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDaily, btnMonthly, btnRun, btnBenchBefore, btnBenchAfter, btnBenchCopy, btnBenchReset, btnReAudit })
                 if (b != null) b.Cursor = b.Enabled ? Cursors.Hand : Cursors.Default;
         }
 
@@ -2242,7 +2724,7 @@ namespace ApexWin
         Control BuildPage1()
         {
             TableLayoutPanel g = Ui.Grid(new RowStyle(SizeType.Absolute, 60), new RowStyle(SizeType.Percent, 100),
-                                         new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 170));
+                                         new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 160));
             banner = new Label();
             banner.Dock = DockStyle.Fill; banner.BackColor = Ui.Card; banner.ForeColor = Ui.Muted;
             banner.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); banner.Padding = new Padding(12, 6, 12, 6);
@@ -2291,7 +2773,7 @@ namespace ApexWin
             btnApply.Click += delegate { OnApply(); };
             btnRevert.Click += delegate
             {
-                if (MessageBox.Show(this, "Se revertirán TODOS los cambios hechos por ApexWin (registro, servicios, tareas, energía).\n\n¿Continuar?",
+                if (MessageBox.Show(this, "Se revertirán TODOS los cambios hechos por ApexWin (registro, servicios, tareas, energía, Discord, Steam).\n\n¿Continuar?",
                     "Revertir cambios", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 RunAsync(log1, delegate(Action<string> log) { BaseOpt.RevertAll(log); }, null);
             };
@@ -2617,7 +3099,7 @@ namespace ApexWin
         }
 
         // ------------------------------------------------------------------
-        //  PÁGINA 4: Mini-Test FPS & Rendimiento (Persistente entre reinicios)
+        //  PÁGINA 4: Mini-Test FPS & Rendimiento (Persistente + Export Discord)
         // ------------------------------------------------------------------
         void LoadSavedBench()
         {
@@ -2685,7 +3167,7 @@ namespace ApexWin
             cmbBenchSec.FlatStyle = FlatStyle.Flat;
             cmbBenchSec.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             cmbBenchSec.Width = 135;
-            cmbBenchSec.Margin = new Padding(0, 6, 12, 0);
+            cmbBenchSec.Margin = new Padding(0, 6, 10, 0);
             cmbBenchSec.Items.AddRange(new object[] {
                 "15 segundos (Rec.)",
                 "30 segundos (Largo)",
@@ -2694,14 +3176,16 @@ namespace ApexWin
             });
             cmbBenchSec.SelectedIndex = 0;
 
-            btnBenchBefore = Ui.Btn("▶  Test ANTES (Guardar)", Ui.Accent, 210);
-            btnBenchAfter  = Ui.Btn("▶  Test DESPUÉS (Comparar)", Ui.Green, 230);
-            btnBenchReset  = Ui.Btn("Borrar historial", Ui.Card, 145);
+            btnBenchBefore = Ui.Btn("▶  Test ANTES", Ui.Accent, 145);
+            btnBenchAfter  = Ui.Btn("▶  Test DESPUÉS", Ui.Green, 160);
+            btnBenchCopy   = Ui.Btn("Copiar para Discord", Ui.Card, 175);
+            btnBenchReset  = Ui.Btn("Borrar historial", Ui.Card, 135);
 
             row.Controls.Add(lblDur);
             row.Controls.Add(cmbBenchSec);
             row.Controls.Add(btnBenchBefore);
             row.Controls.Add(btnBenchAfter);
+            row.Controls.Add(btnBenchCopy);
             row.Controls.Add(btnBenchReset);
             g.Controls.Add(row, 0, 2);
 
@@ -2710,6 +3194,7 @@ namespace ApexWin
 
             btnBenchBefore.Click += delegate { StartMiniBench(true); };
             btnBenchAfter.Click  += delegate { StartMiniBench(false); };
+            btnBenchCopy.Click   += delegate { CopyBenchToClipboard(); };
             btnBenchReset.Click  += delegate
             {
                 BenchResult.ClearSaved();
@@ -2721,10 +3206,42 @@ namespace ApexWin
                 lblDiffStats.Text = "3 · RESULTADO COMPARATIVO\nEjecuta ambos tests para ver el % de mejora en FPS, P1 y RAM.";
                 lblDiffStats.ForeColor = Ui.Txt;
                 benchCanvas.Invalidate();
+                RefreshButtons();
                 Ui.Append(log4, "Historial del Mini-Test eliminado.");
             };
 
             return g;
+        }
+
+        void CopyBenchToClipboard()
+        {
+            if (resBefore == null && resAfter == null) return;
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("⚡ **Resultados ApexWin Optimizer** (`" + hw.Cpu + "` | `" + hw.Gpu + "`)");
+            if (resBefore != null)
+                sb.AppendLine(string.Format("• **ANTES ({0}s):** `{1:0.0} FPS` prom | 1% Low: `{2:0.0} FPS` | Procesos: `{3}` | RAM Disp: `{4}`",
+                    resBefore.DurationSec, resBefore.AvgFps, resBefore.P1Fps, resBefore.ProcCount, U.Fmt(resBefore.FreeRamBytes)));
+            if (resAfter != null)
+                sb.AppendLine(string.Format("• **DESPUÉS ({0}s):** `{1:0.0} FPS` prom | 1% Low: `{2:0.0} FPS` | Procesos: `{3}` | RAM Disp: `{4}`",
+                    resAfter.DurationSec, resAfter.AvgFps, resAfter.P1Fps, resAfter.ProcCount, U.Fmt(resAfter.FreeRamBytes)));
+            if (resBefore != null && resAfter != null)
+            {
+                double diffFps = ((resAfter.AvgFps - resBefore.AvgFps) / Math.Max(1.0, resBefore.AvgFps)) * 100.0;
+                double diffP1  = ((resAfter.P1Fps - resBefore.P1Fps) / Math.Max(1.0, resBefore.P1Fps)) * 100.0;
+                int diffProcs  = resAfter.ProcCount - resBefore.ProcCount;
+                long diffRam   = resAfter.FreeRamBytes - resBefore.FreeRamBytes;
+                sb.AppendLine(string.Format("📈 **MEJORA:** `{0}{1:0.0}% FPS` | `{2}{3:0.0}% 1% Lows` | `{4:+#;-#;0} procesos` | `{5}{6} RAM libre`",
+                    diffFps >= 0 ? "+" : "", diffFps,
+                    diffP1 >= 0 ? "+" : "", diffP1,
+                    diffProcs,
+                    diffRam >= 0 ? "+" : "-", U.Fmt(Math.Abs(diffRam))));
+            }
+            try
+            {
+                Clipboard.SetText(sb.ToString());
+                Ui.Append(log4, "✔ Resumen copiado al portapapeles (listo para pegar en Discord con Ctrl+V).");
+            }
+            catch { }
         }
 
         int SelectedBenchSeconds()
@@ -2946,6 +3463,7 @@ namespace ApexWin
                         lblAfterStats.ForeColor = Color.FromArgb(90, 210, 140);
                     }
                     UpdateBenchComparison();
+                    RefreshButtons();
                 });
             }, null);
         }
@@ -2975,6 +3493,84 @@ namespace ApexWin
                 warnDur
             );
             lblDiffStats.ForeColor = diffFpsPct >= 0 ? Color.FromArgb(90, 225, 145) : Ui.Warn;
+        }
+
+        // ------------------------------------------------------------------
+        //  PÁGINA 5: Auditoría Real de Cuellos de Botella de Hardware
+        // ------------------------------------------------------------------
+        Control BuildPage5()
+        {
+            TableLayoutPanel g = Ui.Grid(
+                new RowStyle(SizeType.Absolute, 44),
+                new RowStyle(SizeType.Percent, 100),
+                new RowStyle(SizeType.Absolute, 52)
+            );
+
+            Label d = Ui.Lbl("Diagnóstico físico y de sistema: detecta fallas reales de configuración que limitan tus FPS (RAM sin XMP/DOCP, Single Channel, monitor clavado a 60Hz, plan de energía o HVCI activo).", 9.5f, Ui.Muted, false);
+            d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
+            g.Controls.Add(d, 0, 0);
+
+            auditPanel = new FlowLayoutPanel();
+            auditPanel.Dock = DockStyle.Fill;
+            auditPanel.FlowDirection = FlowDirection.TopDown;
+            auditPanel.WrapContents = false;
+            auditPanel.AutoScroll = true;
+            auditPanel.BackColor = Ui.Panel;
+            auditPanel.Margin = new Padding(0, 6, 0, 0);
+            auditPanel.Padding = new Padding(10);
+            g.Controls.Add(auditPanel, 0, 1);
+
+            FlowLayoutPanel row = Ui.Row();
+            btnReAudit = Ui.Btn("Volver a analizar Hardware", Ui.Accent, 230);
+            btnReAudit.Click += delegate { RunAuditAsync(); };
+            row.Controls.Add(btnReAudit);
+            g.Controls.Add(row, 0, 2);
+
+            return g;
+        }
+
+        void RunAuditAsync()
+        {
+            audited = true;
+            auditPanel.Controls.Clear();
+            Label loading = Ui.Lbl("Analizando memorias físicas, frecuencia de monitor, plan de energía y kernel...", 10f, Ui.Muted, true);
+            loading.AutoSize = true;
+            auditPanel.Controls.Add(loading);
+
+            Thread t = new Thread(delegate()
+            {
+                List<AuditItem> items = Hw.RunHardwareAudit(hw);
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        auditPanel.Controls.Clear();
+                        foreach (AuditItem it in items)
+                        {
+                            Panel card = new Panel();
+                            card.Width = Math.Max(700, auditPanel.ClientSize.Width - 40);
+                            card.Height = 92;
+                            card.BackColor = Ui.Card;
+                            card.Margin = new Padding(0, 0, 0, 10);
+                            card.Padding = new Padding(12, 8, 12, 8);
+
+                            Label lTitle = Ui.Lbl(it.Title + "   —   " + it.Status, 10f, it.IsWarning ? Ui.Warn : Color.FromArgb(90, 220, 145), true);
+                            lTitle.Dock = DockStyle.Top;
+                            lTitle.Height = 24;
+
+                            Label lDet = Ui.Lbl(it.Detail, 9f, Ui.Txt, false);
+                            lDet.Dock = DockStyle.Fill;
+
+                            card.Controls.Add(lDet);
+                            card.Controls.Add(lTitle);
+                            auditPanel.Controls.Add(card);
+                        }
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
     }
 
