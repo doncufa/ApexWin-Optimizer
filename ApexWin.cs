@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -26,7 +27,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("ApexWin Optimizer & Launcher")]
 [assembly: AssemblyProduct("ApexWin")]
-[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
 
 namespace ApexWin
 {
@@ -109,6 +110,8 @@ namespace ApexWin
         public static extern int SHQueryRecycleBin(string root, ref SHQUERYRBINFO info);
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+        [DllImport("kernel32.dll")]
+        public static extern uint GetOEMCP();
     }
 
     // ========================================================================
@@ -133,6 +136,28 @@ namespace ApexWin
             catch { return false; }
         }
 
+        static Encoding oemEnc;
+
+        // Code page OEM de la consola (ej. 850 en es-AR): las herramientas de consola
+        // (powercfg, fsutil, schtasks...) escriben en OEM, no en ANSI ni UTF-8.
+        public static Encoding OemEncoding
+        {
+            get
+            {
+                if (oemEnc != null) return oemEnc;
+                Encoding e = null;
+                try { e = Encoding.GetEncoding((int)Native.GetOEMCP()); }
+                catch (Exception ex) { Debug.WriteLine("GetOEMCP: " + ex.Message); }
+                if (e == null)
+                {
+                    try { e = Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage); }
+                    catch (Exception ex) { Debug.WriteLine("OEMCodePage: " + ex.Message); }
+                }
+                oemEnc = e ?? Encoding.Default;
+                return oemEnc;
+            }
+        }
+
         public static string Run(string file, string args, int timeoutMs, out int exitCode)
         {
             exitCode = -1;
@@ -144,6 +169,8 @@ namespace ApexWin
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = OemEncoding;
+                psi.StandardErrorEncoding = OemEncoding;
                 using (Process p = Process.Start(psi))
                 {
                     p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
@@ -164,6 +191,48 @@ namespace ApexWin
             }
             catch (Exception ex) { lock (sb) sb.AppendLine(ex.Message); }
             lock (sb) return sb.ToString();
+        }
+
+        // Ejecuta un proceso mostrando su salida línea a línea y permitiendo cancelarlo.
+        // Devuelve el código de salida, o -3 si se canceló (se mata el árbol de procesos).
+        public static int RunCancelable(string file, string args, Encoding enc, Func<bool> cancelled, Action<string> onLine)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(file, args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = enc ?? OemEncoding;
+            psi.StandardErrorEncoding = enc ?? OemEncoding;
+            using (Process p = Process.Start(psi))
+            {
+                DataReceivedEventHandler h = delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) onLine(e.Data); };
+                p.OutputDataReceived += h;
+                p.ErrorDataReceived += h;
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                while (!p.WaitForExit(250))
+                {
+                    if (cancelled != null && cancelled())
+                    {
+                        int ec;
+                        Run(SysExe("taskkill.exe"), "/T /F /PID " + p.Id, 15000, out ec);
+                        p.WaitForExit(5000);
+                        return -3;
+                    }
+                }
+                p.WaitForExit();
+                return p.ExitCode;
+            }
+        }
+
+        // Ruta a un ejecutable de System32 (usa Sysnative si el proceso fuera de 32 bits en un Windows de 64).
+        public static string SysExe(string exe)
+        {
+            string win = Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows";
+            string dir = (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess) ? "Sysnative" : "System32";
+            string full = Path.Combine(Path.Combine(win, dir), exe);
+            return File.Exists(full) ? full : exe;
         }
 
         public static bool RunOk(string file, string args, int timeoutMs)
@@ -213,7 +282,7 @@ namespace ApexWin
 
     static class Updater
     {
-        public const string CurrentVersion = "1.6.0";
+        public const string CurrentVersion = "1.7.0";
         const string ApiUrl = "https://api.github.com/repos/doncufa/ApexWin-Optimizer/releases/latest";
 
         public static bool IsAllowedUrl(string url)
@@ -358,6 +427,169 @@ namespace ApexWin
         {
             try { return File.Exists(PathFile) && new FileInfo(PathFile).Length > 0; } catch { return false; }
         }
+
+        // Marca el inicio de un tweak: "#\t<num>\t<fecha>\t<título>". RevertAll y el panel lo usan para agrupar.
+        public static void Mark(int num, string title)
+        {
+            Append("#\t" + num + "\t" + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + "\t" + (title ?? "").Replace("\t", " "));
+        }
+
+        public static string[] ReadAll()
+        {
+            lock (Lk)
+            {
+                return File.Exists(PathFile) ? File.ReadAllLines(PathFile, Encoding.UTF8) : new string[0];
+            }
+        }
+
+        public static bool IsMarker(string line) { return line != null && line.StartsWith("#\t"); }
+
+        // Quita líneas vacías y marcadores que ya no tienen cambios debajo.
+        static List<string> CleanMarkers(IList<string> lines)
+        {
+            List<string> outL = new List<string>();
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string l = lines[i];
+                if (l.Trim().Length == 0) continue;
+                if (IsMarker(l))
+                {
+                    bool hasContent = false;
+                    for (int j = i + 1; j < lines.Count; j++)
+                    {
+                        if (lines[j].Trim().Length == 0) continue;
+                        if (!IsMarker(lines[j])) hasContent = true;
+                        break;
+                    }
+                    if (!hasContent) continue;
+                }
+                outL.Add(l);
+            }
+            return outL;
+        }
+
+        // Reescribe el diario de forma atómica (archivo temporal + reemplazo). Si no quedan cambios, lo borra.
+        public static void Rewrite(IList<string> lines)
+        {
+            lock (Lk)
+            {
+                List<string> clean = CleanMarkers(lines);
+                if (clean.Count == 0)
+                {
+                    if (File.Exists(PathFile)) File.Delete(PathFile);
+                    return;
+                }
+                Directory.CreateDirectory(Dir);
+                string tmp = PathFile + ".tmp";
+                File.WriteAllLines(tmp, clean.ToArray(), Encoding.UTF8);
+                if (File.Exists(PathFile))
+                {
+                    try { File.Replace(tmp, PathFile, null); }
+                    catch (IOException ex)
+                    {
+                        Debug.WriteLine("Journal.Rewrite Replace: " + ex.Message);
+                        File.Copy(tmp, PathFile, true);
+                        File.Delete(tmp);
+                    }
+                }
+                else File.Move(tmp, PathFile);
+            }
+        }
+
+        // Quita del diario las líneas indicadas (índices sobre "snapshot"). Si el diario cambió, busca por texto.
+        public static void RemoveLines(string[] snapshot, ICollection<int> indexes)
+        {
+            lock (Lk)
+            {
+                List<string> cur = new List<string>(ReadAll());
+                bool same = cur.Count == snapshot.Length;
+                for (int i = 0; same && i < cur.Count; i++) if (cur[i] != snapshot[i]) same = false;
+                if (same)
+                {
+                    List<int> sorted = new List<int>(indexes);
+                    sorted.Sort();
+                    for (int k = sorted.Count - 1; k >= 0; k--) cur.RemoveAt(sorted[k]);
+                }
+                else
+                {
+                    foreach (int i in indexes)
+                    {
+                        int pos = cur.IndexOf(snapshot[i]);
+                        if (pos >= 0) cur.RemoveAt(pos);
+                    }
+                }
+                Rewrite(cur);
+            }
+        }
+
+        // Conserva solo los últimos "keep" diarios ya revertidos (revert_*.done).
+        public static void RotateDone(int keep, Action<string> log)
+        {
+            try
+            {
+                if (!Directory.Exists(Dir)) return;
+                List<FileInfo> done = new List<FileInfo>();
+                foreach (string f in Directory.GetFiles(Dir, "revert_*.done")) done.Add(new FileInfo(f));
+                done.Sort(delegate(FileInfo a, FileInfo b) { return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc); });
+                for (int i = keep; i < done.Count; i++)
+                {
+                    try { done[i].Delete(); }
+                    catch (Exception ex) { log("   no se pudo borrar el diario antiguo " + done[i].Name + ": " + ex.Message); }
+                }
+            }
+            catch (Exception ex) { log("   rotación de diarios: " + ex.Message); }
+        }
+
+        // Si el diario supera 1 MB (muchas aplicaciones repetidas), lo compacta sin perder la capacidad de revertir:
+        // por cada valor de registro / servicio / tarea / hibernación se conserva la PRIMERA línea (el valor original)
+        // y, en el registro, se le actualiza el "valor esperado" con el de la última aplicación.
+        // Antes se guarda una copia completa como revert_precompactado_*.done.
+        public static void CompactIfLarge(Action<string> log)
+        {
+            const long MaxBytes = 1024 * 1024;
+            lock (Lk)
+            {
+                try
+                {
+                    if (!File.Exists(PathFile) || new FileInfo(PathFile).Length < MaxBytes) return;
+                    string[] lines = ReadAll();
+                    File.Copy(PathFile, Path.Combine(Dir, "revert_precompactado_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".done"), true);
+
+                    Dictionary<string, int> first = new Dictionary<string, int>();
+                    List<string> outL = new List<string>();
+                    foreach (string line in lines)
+                    {
+                        string[] p = line.Split('\t');
+                        string key = null;
+                        if (p[0] == "V" && p.Length >= 4) key = "V|" + p[1] + "|" + p[2].ToLowerInvariant() + "|" + p[3].ToLowerInvariant();
+                        else if (p[0] == "S" && p.Length >= 2) key = "S|" + p[1].ToLowerInvariant();
+                        else if (p[0] == "T" && p.Length >= 2) key = "T|" + p[1].ToLowerInvariant();
+                        else if (p[0] == "H") key = "H";
+                        else if (p[0] == "W" && p.Length >= 4) key = "W|" + p[1].ToLowerInvariant() + "|" + p[3].ToLowerInvariant();
+
+                        if (key != null && first.ContainsKey(key))
+                        {
+                            if (p[0] == "V" && p.Length >= 9)
+                            {
+                                string[] f = outL[first[key]].Split('\t');
+                                if (f.Length >= 7)
+                                {
+                                    string keyExisted = f.Length > 9 ? f[9] : "1";
+                                    outL[first[key]] = string.Join("\t", new string[] { f[0], f[1], f[2], f[3], f[4], f[5], f[6], p[7], p[8], keyExisted });
+                                }
+                            }
+                            continue;
+                        }
+                        if (key != null) first[key] = outL.Count;
+                        outL.Add(line);
+                    }
+                    Rewrite(outL);
+                    log("Diario de cambios compactado: " + lines.Length + " → " + outL.Count + " líneas (copia completa guardada).");
+                    RotateDone(10, log);
+                }
+                catch (Exception ex) { log("   no se pudo compactar el diario: " + ex.Message); }
+            }
+        }
     }
 
     static class RegTool
@@ -399,11 +631,13 @@ namespace ApexWin
             {
                 string enc = "";
                 bool existed = false;
+                bool keyExisted = false;
                 RegistryValueKind oldKind = RegistryValueKind.DWord;
                 using (RegistryKey k = b.OpenSubKey(sub, false))
                 {
                     if (k != null)
                     {
+                        keyExisted = true;
                         object o = k.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                         if (o != null)
                         {
@@ -413,7 +647,9 @@ namespace ApexWin
                         }
                     }
                 }
-                Journal.Append(string.Join("\t", new string[] { "V", hive, sub, name, oldKind.ToString(), existed ? "1" : "0", enc }));
+                // Campos 7-9 (desde v1.7): tipo nuevo, valor nuevo y si la clave ya existía. Las líneas viejas solo tienen 0-6.
+                Journal.Append(string.Join("\t", new string[] { "V", hive, sub, name, oldKind.ToString(), existed ? "1" : "0", enc,
+                                                                kind.ToString(), Encode(value, kind), keyExisted ? "1" : "0" }));
                 using (RegistryKey k = b.CreateSubKey(sub))
                     k.SetValue(name, value, kind);
             }
@@ -450,6 +686,68 @@ namespace ApexWin
                 }
             }
             catch { return def; }
+        }
+
+        // Lee un valor en el mismo formato codificado que usa el diario. Devuelve true si el valor existe.
+        public static bool ReadEncoded(string hive, string sub, string name, out string kindStr, out string enc, out bool keyExists)
+        {
+            kindStr = ""; enc = ""; keyExists = false;
+            using (RegistryKey b = Base(hive))
+            using (RegistryKey k = b.OpenSubKey(sub, false))
+            {
+                if (k == null) return false;
+                keyExists = true;
+                object o = k.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (o == null) return false;
+                RegistryValueKind kind = k.GetValueKind(name);
+                kindStr = kind.ToString();
+                enc = Encode(o, kind);
+                return true;
+            }
+        }
+
+        // Texto legible de un valor codificado del diario.
+        public static string Pretty(string kindStr, string enc)
+        {
+            try
+            {
+                RegistryValueKind kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), kindStr);
+                object o = Decode(enc, kind);
+                if (kind == RegistryValueKind.DWord) { int v = (int)o; return v + " (0x" + v.ToString("X8") + ")"; }
+                if (kind == RegistryValueKind.QWord) return Convert.ToString(o);
+                if (kind == RegistryValueKind.Binary)
+                {
+                    byte[] bytes = (byte[])o;
+                    return BitConverter.ToString(bytes, 0, Math.Min(16, bytes.Length)) + (bytes.Length > 16 ? "…" : "");
+                }
+                if (kind == RegistryValueKind.MultiString) return string.Join(" | ", (string[])o);
+                return "\"" + Convert.ToString(o) + "\"";
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("RegTool.Pretty: " + ex.Message);
+                return "(ilegible)";
+            }
+        }
+
+        // Borra la clave si quedó vacía (sin valores ni subclaves). Solo la hoja, nunca las claves padre.
+        public static bool DeleteKeyIfEmpty(string hive, string sub)
+        {
+            int cut = sub.LastIndexOf('\\');
+            if (cut <= 0) return false;
+            using (RegistryKey b = Base(hive))
+            {
+                using (RegistryKey k = b.OpenSubKey(sub, false))
+                {
+                    if (k == null || k.ValueCount > 0 || k.SubKeyCount > 0) return false;
+                }
+                using (RegistryKey parent = b.OpenSubKey(sub.Substring(0, cut), true))
+                {
+                    if (parent == null) return false;
+                    parent.DeleteSubKey(sub.Substring(cut + 1), false);
+                    return true;
+                }
+            }
         }
 
         public static void Restore(string hive, string sub, string name, string kindStr, bool existed, string enc)
@@ -581,6 +879,27 @@ namespace ApexWin
         public string Status;
         public string Detail;
         public bool IsWarning;
+        public bool IsInfo;     // informativo (ni OK ni advertencia)
+
+        public static AuditItem Make(string title, string status, string detail, bool warn, bool info)
+        {
+            AuditItem it = new AuditItem();
+            it.Title = title; it.Status = status; it.Detail = detail; it.IsWarning = warn; it.IsInfo = info;
+            return it;
+        }
+        public static AuditItem Ok(string title, string status, string detail) { return Make(title, "✔ " + status, detail, false, false); }
+        public static AuditItem Warn(string title, string status, string detail) { return Make(title, "⚠ " + status, detail, true, false); }
+        public static AuditItem Info(string title, string status, string detail) { return Make(title, "ℹ " + status, detail, false, true); }
+    }
+
+    // Un chequeo de auditoría: recibe "¿se canceló?" y un logger de errores.
+    delegate List<AuditItem> AuditCheck(Func<bool> cancelled, Action<string> logErr);
+
+    class AuditSection
+    {
+        public string Name;
+        public AuditCheck Fn;
+        public AuditSection(string name, AuditCheck fn) { Name = name; Fn = fn; }
     }
 
     static class Hw
@@ -651,7 +970,8 @@ namespace ApexWin
             try
             {
                 int stickCount = 0;
-                uint minClock = 99999;
+                uint minConfigured = 0;   // ConfiguredClockSpeed: frecuencia a la que corre realmente
+                uint minRated = 0;        // Speed: frecuencia nominal del módulo
                 List<string> sticksDesc = new List<string>();
                 using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT Capacity, Speed, ConfiguredClockSpeed FROM Win32_PhysicalMemory"))
                 {
@@ -659,14 +979,20 @@ namespace ApexWin
                     {
                         stickCount++;
                         ulong cap = Convert.ToUInt64(o["Capacity"]);
-                        uint spd = 0;
-                        try { spd = Convert.ToUInt32(o["ConfiguredClockSpeed"]); } catch { }
-                        if (spd == 0) { try { spd = Convert.ToUInt32(o["Speed"]); } catch { } }
-                        if (spd > 0 && spd < minClock) minClock = spd;
+                        uint conf = ReadUInt(o, "ConfiguredClockSpeed");
+                        uint rated = ReadUInt(o, "Speed");
+                        if (conf > 0 && (minConfigured == 0 || conf < minConfigured)) minConfigured = conf;
+                        if (rated > 0 && (minRated == 0 || rated < minRated)) minRated = rated;
                         double gb = Math.Round(cap / 1073741824.0, 1);
-                        sticksDesc.Add(gb + " GB @ " + spd + " MHz");
+                        if (conf > 0 && rated > 0 && conf != rated)
+                            sticksDesc.Add(gb + " GB @ " + conf + " de " + rated + " MHz");
+                        else
+                            sticksDesc.Add(gb + " GB @ " + (conf > 0 ? conf : rated) + " MHz");
                     }
                 }
+                uint effective = minConfigured > 0 ? minConfigured : minRated;
+                bool isAmd = hw.Cpu.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             hw.Cpu.IndexOf("Ryzen", StringComparison.OrdinalIgnoreCase) >= 0;
 
                 AuditItem ramCh = new AuditItem();
                 ramCh.Title = "Configuración de Canales de Memoria RAM";
@@ -685,18 +1011,29 @@ namespace ApexWin
                 list.Add(ramCh);
 
                 AuditItem ramSpd = new AuditItem();
-                ramSpd.Title = "Velocidad de Reloj de RAM (Perfil XMP / DOCP)";
-                if (minClock == 2133 || minClock == 2400 || minClock == 2666)
+                ramSpd.Title = "Velocidad de Reloj de RAM (Perfil XMP / DOCP / EXPO)";
+                string fclkTip = isAmd && effective > 0
+                    ? " En procesadores Ryzen verifica que el FCLK (Infinity Fabric) esté a la mitad exacta (" + (effective / 2) + " MHz)."
+                    : "";
+                if (minConfigured > 0 && minRated > 0 && minConfigured < minRated)
                 {
                     ramSpd.IsWarning = true;
-                    ramSpd.Status = "⚠ POSIBLE XMP / DOCP DESACTIVADO (" + minClock + " MHz)";
-                    ramSpd.Detail = "Tus memorias están corriendo a " + minClock + " MHz (frecuencia base JEDEC). Si tus memorias son de 3000/3200/3600 MHz, entra a la BIOS y activa el perfil XMP / D.O.C.P. (y fija el FCLK a la mitad en procesadores Ryzen).";
+                    ramSpd.Status = "⚠ RAM LIMITADA POR PLACA/CPU (" + minConfigured + " MHz de " + minRated + ")";
+                    ramSpd.Detail = "Los módulos admiten " + minRated + " MHz pero están corriendo a " + minConfigured + " MHz. Puede ser que el perfil XMP / D.O.C.P. / EXPO esté desactivado en la BIOS, o que la placa o el controlador de memoria del CPU no soporten esa frecuencia (habitual en chipsets económicos o con 4 módulos). Revisa la BIOS y la lista de compatibilidad de tu placa." + fclkTip;
+                }
+                else if (effective == 2133 || effective == 2400 || effective == 2666)
+                {
+                    ramSpd.IsWarning = true;
+                    ramSpd.Status = "⚠ POSIBLE XMP / DOCP DESACTIVADO (" + effective + " MHz)";
+                    ramSpd.Detail = "Tus memorias están corriendo a " + effective + " MHz (frecuencia base JEDEC). Si tus memorias son de 3000/3200/3600 MHz, entra a la BIOS y activa el perfil XMP / D.O.C.P. / EXPO." + fclkTip;
                 }
                 else
                 {
                     ramSpd.IsWarning = false;
-                    ramSpd.Status = "✔ FRECUENCIA ACTIVA (" + (minClock < 99999 ? minClock + " MHz" : "OK") + ")";
-                    ramSpd.Detail = "Las memorias están operando por encima de la velocidad base JEDEC. En procesadores Ryzen 3000/5000 verifica que el FCLK (Infinity Fabric) esté a la mitad exacta (" + (minClock / 2) + " MHz).";
+                    ramSpd.Status = "✔ FRECUENCIA DE RAM: " + (effective > 0 ? effective + " MHz" : "no informada");
+                    ramSpd.Detail = (effective > 0
+                        ? "Las memorias corren a la frecuencia que reportan los módulos (" + effective + " MHz)."
+                        : "Windows no informa la frecuencia de los módulos.") + fclkTip;
                 }
                 list.Add(ramSpd);
             }
@@ -759,6 +1096,26 @@ namespace ApexWin
             }
             catch { }
 
+            // 3b. HAGS (Programación de GPU acelerada por hardware): solo lectura + consejo según la GPU
+            try
+            {
+                int mode = RegTool.ReadDword("HKLM", @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 0);
+                string gpu = hw != null && hw.Gpu != null ? hw.Gpu : "";
+                bool rtxFg = Regex.IsMatch(gpu, @"RTX\s*(40|50|60)\d\d", RegexOptions.IgnoreCase);
+                string title = "Programación de GPU acelerada por hardware (HAGS)";
+                string state = mode == 2 ? "ACTIVADA" : (mode == 1 ? "DESACTIVADA" : "LA DECIDE WINDOWS");
+                string how = " Se cambia en Configuración > Sistema > Pantalla > Gráficos > Cambiar la configuración de gráficos predeterminada (requiere reiniciar). ApexWin no la modifica.";
+                if (rtxFg && mode != 2)
+                    list.Add(AuditItem.Make(title, "⚠ HAGS " + state + " EN UNA RTX 40 O POSTERIOR",
+                        "Tu GPU (" + gpu + ") admite DLSS Frame Generation, que necesita HAGS activado. Si usas Frame Generation, actívalo." + how, true, false));
+                else if (rtxFg)
+                    list.Add(AuditItem.Make(title, "✔ HAGS ACTIVADA", "Correcto para tu GPU (" + gpu + "): DLSS Frame Generation puede funcionar." + how, false, false));
+                else
+                    list.Add(AuditItem.Info(title, "HAGS " + state,
+                        "En tu GPU (" + (gpu.Length > 0 ? gpu : "desconocida") + ") HAGS no cambia los FPS de forma medible: lo mejor es dejar que Windows decida. Solo conviene activarlo si usas DLSS Frame Generation (NVIDIA RTX 40 o posterior)." + how));
+            }
+            catch (Exception ex) { list.Add(AuditItem.Info("Programación de GPU acelerada por hardware (HAGS)", "NO SE PUDO LEER", "Error: " + ex.Message)); }
+
             // 4. Auditoría de Virtualización / VBS (Memory Integrity)
             try
             {
@@ -782,6 +1139,20 @@ namespace ApexWin
             catch { }
 
             return list;
+        }
+
+        static uint ReadUInt(ManagementBaseObject o, string prop)
+        {
+            try
+            {
+                object v = o[prop];
+                return v == null ? 0u : Convert.ToUInt32(v);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("WMI " + prop + ": " + ex.Message);
+                return 0;
+            }
         }
 
         static bool DetectNotebook()
@@ -837,66 +1208,1009 @@ namespace ApexWin
     }
 
     // ========================================================================
-    //  Memoria / Standby List
+    //  Diagnóstico del sistema (pestaña 6) - SOLO LECTURA
     // ========================================================================
-    static class Mem
+    static class Diag
     {
-        public static void Get(out long total, out long avail, out long standby, out long free)
+        public static AuditItem Fail(string title, Exception ex, Action<string> logErr)
         {
-            Native.MEMORYSTATUSEX m = new Native.MEMORYSTATUSEX();
-            m.dwLength = (uint)Marshal.SizeOf(typeof(Native.MEMORYSTATUSEX));
-            total = 0; avail = 0; standby = -1; free = -1;
-            if (Native.GlobalMemoryStatusEx(ref m)) { total = (long)m.ullTotalPhys; avail = (long)m.ullAvailPhys; }
+            logErr(title + ": " + ex.Message);
+            return AuditItem.Info(title, "NO SE PUDO VERIFICAR", "Error al consultar: " + ex.Message + ". Si no estás ejecutando como Administrador, reinicia ApexWin como Administrador y vuelve a analizar.");
+        }
+
+        static object Prop(ManagementBaseObject o, string name)
+        {
+            try { return o[name]; }
+            catch (ManagementException) { return null; }   // la propiedad no existe en esta versión de Windows
+        }
+
+        static string Str(ManagementBaseObject o, string name)
+        {
+            object v = Prop(o, name);
+            return v == null ? "" : Convert.ToString(v).Trim();
+        }
+
+        static long Num(ManagementBaseObject o, string name, long def)
+        {
+            object v = Prop(o, name);
+            if (v == null) return def;
+            try { return Convert.ToInt64(v); }
+            catch (Exception) { return def; }
+        }
+
+        // ---------------- Espacio libre en la unidad del sistema ----------------
+        public static List<AuditItem> FreeSpace(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Espacio libre en la unidad del sistema";
             try
             {
-                using (ManagementObjectSearcher s = new ManagementObjectSearcher(
-                    "SELECT FreeAndZeroPageListBytes, StandbyCacheNormalPriorityBytes, StandbyCacheReserveBytes, StandbyCacheCoreBytes FROM Win32_PerfRawData_PerfOS_Memory"))
+                string sys = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\') + "\\";
+                DriveInfo d = new DriveInfo(sys);
+                double pct = d.TotalSize > 0 ? d.AvailableFreeSpace * 100.0 / d.TotalSize : 0;
+                string txt = U.Fmt(d.AvailableFreeSpace) + " libres de " + U.Fmt(d.TotalSize) + " (" + pct.ToString("0.0") + " %)";
+                if (pct < 15)
+                    l.Add(AuditItem.Warn(title + " (" + sys + ")", "POCO ESPACIO: " + pct.ToString("0") + " % LIBRE",
+                        txt + ". Con menos del 15 % libre Windows Update, la memoria virtual y los juegos (shaders, parches) pueden fallar o ir más lentos. Usa la pestaña 3 (Mantenimiento) o el Liberador de espacio, y mueve juegos o archivos grandes a otro disco."));
+                else
+                    l.Add(AuditItem.Ok(title + " (" + sys + ")", pct.ToString("0") + " % LIBRE", txt + "."));
+            }
+            catch (Exception ex) { l.Add(Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- Driver de video ----------------
+        public static List<AuditItem> GpuDriver(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Driver de video";
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT Name, DriverVersion, DriverDate FROM Win32_VideoController"))
                     foreach (ManagementObject o in s.Get())
                     {
-                        free = Convert.ToInt64(o["FreeAndZeroPageListBytes"]);
-                        standby = Convert.ToInt64(o["StandbyCacheNormalPriorityBytes"]) +
-                                  Convert.ToInt64(o["StandbyCacheReserveBytes"]) +
-                                  Convert.ToInt64(o["StandbyCacheCoreBytes"]);
+                        string name = Str(o, "Name");
+                        string low = name.ToLowerInvariant();
+                        if (low.Contains("remote") || low.Contains("parsec") || low.Contains("virtual") || low.Contains("mirage")) continue;
+                        string ver = Str(o, "DriverVersion");
+                        string rawDate = Str(o, "DriverDate");
+                        DateTime date = DateTime.MinValue;
+                        if (rawDate.Length > 0)
+                        {
+                            try { date = ManagementDateTimeConverter.ToDateTime(rawDate); }
+                            catch (Exception ex) { logErr("Fecha de driver '" + rawDate + "': " + ex.Message); }
+                        }
+                        string t = title + " · " + name;
+                        string info = "Versión " + (ver.Length > 0 ? ver : "n/d") + (date != DateTime.MinValue ? ", fecha " + date.ToString("dd/MM/yyyy") : "");
+
+                        if (low.Contains("basic display") || low.Contains("básico") || low.Contains("basic render"))
+                        {
+                            l.Add(AuditItem.Warn(t, "SIN DRIVER DE LA GPU",
+                                "Windows está usando el adaptador genérico de Microsoft: no hay aceleración 3D real y los juegos no funcionarán bien. Instala el driver desde la web de NVIDIA, AMD o Intel (o del fabricante de tu notebook)."));
+                            continue;
+                        }
+                        if (date == DateTime.MinValue)
+                        {
+                            l.Add(AuditItem.Info(t, "FECHA DESCONOCIDA", info + ". Windows no informa la fecha del driver."));
+                            continue;
+                        }
+                        int days = (int)(DateTime.Now - date).TotalDays;
+                        if (days > 182)
+                            l.Add(AuditItem.Warn(t, "DRIVER CON " + (days / 30) + " MESES",
+                                info + ". Tiene más de 6 meses: los drivers nuevos suelen traer correcciones y optimizaciones para juegos recientes. Descarga el último desde la web del fabricante (o la app NVIDIA / AMD Adrenalin / Intel). Si este driver te funciona estable a propósito, puedes ignorar el aviso."));
+                        else
+                            l.Add(AuditItem.Ok(t, "DRIVER RECIENTE", info + " (" + days + " días)."));
+                    }
+                if (l.Count == 0) l.Add(AuditItem.Info(title, "SIN GPU DETECTADA", "WMI no devolvió adaptadores de video físicos."));
+            }
+            catch (Exception ex) { l.Add(Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- Secure Boot, TPM, antivirus y firewall ----------------
+        public static List<AuditItem> Platform(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+
+            const string tSb = "Secure Boot (Arranque seguro)";
+            try
+            {
+                int sb = RegTool.ReadDword("HKLM", @"SYSTEM\CurrentControlSet\Control\SecureBoot\State", "UEFISecureBootEnabled", -1);
+                if (sb == 1)
+                    l.Add(AuditItem.Ok(tSb, "ACTIVADO", "El firmware UEFI solo carga cargadores de arranque firmados."));
+                else if (sb == 0)
+                    l.Add(AuditItem.Warn(tSb, "DESACTIVADO", "El equipo es UEFI pero Secure Boot está apagado. Algunos anticheats (por ejemplo Vanguard de Valorant o el de Battlefield 6) lo exigen. Se activa desde la BIOS/UEFI (sección Boot o Security). Si usas Linux en dual boot o drivers sin firmar, revísalo antes de activarlo."));
+                else
+                    l.Add(AuditItem.Info(tSb, "NO DISPONIBLE", "Windows no informa estado de Secure Boot: probablemente el sistema arranca en modo BIOS heredado (CSM/Legacy) en lugar de UEFI."));
+            }
+            catch (Exception ex) { l.Add(Fail(tSb, ex, logErr)); }
+
+            const string tTpm = "Chip de seguridad TPM";
+            try
+            {
+                ManagementScope sc = new ManagementScope(@"\\.\root\CIMV2\Security\MicrosoftTpm");
+                sc.Connect();
+                bool found = false;
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(sc, new ObjectQuery("SELECT * FROM Win32_Tpm")))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        found = true;
+                        string spec = Str(o, "SpecVersion");
+                        string major = spec.Split(',')[0].Trim();
+                        bool enabled = Num(o, "IsEnabled_InitialValue", 0) != 0;
+                        bool active = Num(o, "IsActivated_InitialValue", 0) != 0;
+                        string det = "Versión de especificación: " + (spec.Length > 0 ? spec : "n/d") + ". Habilitado: " + (enabled ? "sí" : "no") + ", activado: " + (active ? "sí" : "no") + ".";
+                        if (major.StartsWith("2") && enabled && active)
+                            l.Add(AuditItem.Ok(tTpm, "TPM " + major + " ACTIVO", det));
+                        else if (!major.StartsWith("2"))
+                            l.Add(AuditItem.Warn(tTpm, "TPM " + (major.Length > 0 ? major : "?") + " (NO ES 2.0)", det + " Windows 11 y algunos anticheats requieren TPM 2.0. En muchas placas se puede cambiar a fTPM (AMD) o PTT (Intel) desde la BIOS."));
+                        else
+                            l.Add(AuditItem.Warn(tTpm, "TPM 2.0 DESACTIVADO", det + " Actívalo desde la BIOS (fTPM en AMD, PTT en Intel)."));
                         break;
                     }
+                if (!found)
+                    l.Add(AuditItem.Warn(tTpm, "NO SE DETECTÓ TPM", "No hay TPM visible para Windows. Suele estar apagado en la BIOS: búscalo como fTPM (AMD), PTT (Intel) o \"Security Device Support\"."));
             }
-            catch { }
-        }
+            catch (Exception ex) { l.Add(Fail(tTpm, ex, logErr)); }
 
-        public static string Describe()
-        {
-            long t, a, s, f;
-            Get(out t, out a, out s, out f);
-            return "RAM libre: " + U.Fmt(f) + "  |  Standby: " + U.Fmt(s) + "  |  Disponible total: " + U.Fmt(a);
-        }
-
-        static bool EnablePrivilege(string name)
-        {
-            IntPtr tok;
-            if (!Native.OpenProcessToken(Process.GetCurrentProcess().Handle, 0x28, out tok)) return false;
+            // Antivirus registrados en el Centro de seguridad (incluye antivirus de terceros)
+            List<string> thirdAv = new List<string>();
+            List<string> thirdFw = new List<string>();
             try
             {
-                Native.TOKEN_PRIVILEGES tp = new Native.TOKEN_PRIVILEGES();
-                tp.Count = 1;
-                tp.Attr = 2;
-                if (!Native.LookupPrivilegeValue(null, name, out tp.Luid)) return false;
-                bool ok = Native.AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
-                return ok && Marshal.GetLastWin32Error() == 0;
+                ManagementScope sc2 = new ManagementScope(@"\\.\root\SecurityCenter2");
+                sc2.Connect();
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(sc2, new ObjectQuery("SELECT displayName, productState FROM AntiVirusProduct")))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        string n = Str(o, "displayName");
+                        long st = Num(o, "productState", 0);
+                        bool on = ((st >> 12) & 0xF) == 1;
+                        if (n.IndexOf("Defender", StringComparison.OrdinalIgnoreCase) < 0 && on) thirdAv.Add(n);
+                    }
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(sc2, new ObjectQuery("SELECT displayName, productState FROM FirewallProduct")))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        long st = Num(o, "productState", 0);
+                        if (((st >> 12) & 0xF) == 1) thirdFw.Add(Str(o, "displayName"));
+                    }
             }
-            finally { Native.CloseHandle(tok); }
-        }
+            catch (Exception ex) { logErr("SecurityCenter2: " + ex.Message); }
 
-        public static bool PurgeStandby()
-        {
-            if (!EnablePrivilege("SeProfileSingleProcessPrivilege")) return false;
-            IntPtr p = Marshal.AllocHGlobal(4);
+            const string tAv = "Antivirus (Microsoft Defender)";
             try
             {
-                Marshal.WriteInt32(p, 4);
-                return Native.NtSetSystemInformation(80, p, 4) == 0;
+                bool defOk = false; bool defFound = false;
+                string det = "";
+                try
+                {
+                    ManagementScope sc = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
+                    sc.Connect();
+                    using (ManagementObjectSearcher s = new ManagementObjectSearcher(sc, new ObjectQuery("SELECT * FROM MSFT_MpComputerStatus")))
+                        foreach (ManagementObject o in s.Get())
+                        {
+                            defFound = true;
+                            bool av = Num(o, "AntivirusEnabled", 0) != 0;
+                            bool rtp = Num(o, "RealTimeProtectionEnabled", 0) != 0;
+                            bool tamper = Num(o, "IsTamperProtected", 0) != 0;
+                            string sig = Str(o, "AntivirusSignatureLastUpdated");
+                            string sigTxt = "n/d";
+                            if (sig.Length > 0)
+                            {
+                                try { sigTxt = ManagementDateTimeConverter.ToDateTime(sig).ToString("dd/MM/yyyy"); }
+                                catch (Exception ex) { logErr("Fecha de firmas Defender: " + ex.Message); }
+                            }
+                            defOk = av && rtp;
+                            det = "Antivirus: " + (av ? "activo" : "inactivo") + ", protección en tiempo real: " + (rtp ? "activa" : "APAGADA") + ", protección contra alteraciones: " + (tamper ? "activa" : "apagada") + ", firmas actualizadas el " + sigTxt + ".";
+                            break;
+                        }
+                }
+                catch (ManagementException ex) { logErr("Defender WMI: " + ex.Message); }
+
+                if (defOk)
+                    l.Add(AuditItem.Ok(tAv, "PROTECCIÓN ACTIVA", det));
+                else if (thirdAv.Count > 0)
+                    l.Add(AuditItem.Info("Antivirus", "PROTEGIDO POR " + string.Join(", ", thirdAv.ToArray()).ToUpperInvariant(),
+                        "Defender está en modo pasivo porque hay otro antivirus activo registrado en Windows. Es normal." + (det.Length > 0 ? " Estado de Defender: " + det : "")));
+                else
+                    l.Add(AuditItem.Warn(tAv, defFound ? "PROTECCIÓN EN TIEMPO REAL APAGADA" : "SIN ANTIVIRUS DETECTADO",
+                        (det.Length > 0 ? det + " " : "") + "No se encontró ningún antivirus activo. Actívalo desde Seguridad de Windows > Protección antivirus y contra amenazas. Si lo desactivó una ISO modificada (AtlasOS, ReviOS...), es una decisión de esa ISO: tenlo en cuenta al descargar archivos."));
             }
-            catch { return false; }
-            finally { Marshal.FreeHGlobal(p); }
+            catch (Exception ex) { l.Add(Fail(tAv, ex, logErr)); }
+
+            const string tFw = "Firewall de Windows";
+            try
+            {
+                ManagementScope sc = new ManagementScope(@"\\.\root\StandardCimv2");
+                sc.Connect();
+                List<string> off = new List<string>(); List<string> on = new List<string>();
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(sc, new ObjectQuery("SELECT Name, Enabled FROM MSFT_NetFirewallProfile")))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        string n = Str(o, "Name");
+                        if (Num(o, "Enabled", 1) == 0) off.Add(n); else on.Add(n);
+                    }
+                if (off.Count == 0)
+                    l.Add(AuditItem.Ok(tFw, "ACTIVO EN TODOS LOS PERFILES", "Perfiles activos: " + string.Join(", ", on.ToArray()) + "."));
+                else if (thirdFw.Count > 0)
+                    l.Add(AuditItem.Info(tFw, "GESTIONADO POR " + string.Join(", ", thirdFw.ToArray()).ToUpperInvariant(),
+                        "El firewall de Windows está apagado en: " + string.Join(", ", off.ToArray()) + ", pero hay otro firewall activo registrado. Es normal."));
+                else
+                    l.Add(AuditItem.Warn(tFw, "APAGADO EN: " + string.Join(", ", off.ToArray()).ToUpperInvariant(),
+                        "Sin firewall, cualquier servicio que escuche en la red queda expuesto (sobre todo en redes públicas o Wi-Fi compartidas). Actívalo en Seguridad de Windows > Firewall y protección de red. Si un juego no conecta, es mejor crear una regla para ese juego que apagar el firewall."));
+            }
+            catch (Exception ex) { l.Add(Fail(tFw, ex, logErr)); }
+
+            return l;
+        }
+
+        // ---------------- Dispositivos con error ----------------
+        static string PnpCodeText(int c)
+        {
+            switch (c)
+            {
+                case 1: return "no está configurado correctamente";
+                case 3: return "driver dañado o falta de memoria";
+                case 10: return "el dispositivo no puede iniciar";
+                case 12: return "no hay recursos libres suficientes";
+                case 14: return "requiere reiniciar el equipo";
+                case 18: return "hay que reinstalar los drivers";
+                case 19: return "configuración del registro dañada";
+                case 21: return "Windows lo está quitando";
+                case 22: return "desactivado manualmente";
+                case 24: return "no está presente o falta su driver";
+                case 28: return "no tiene drivers instalados";
+                case 29: return "desactivado por el firmware/BIOS";
+                case 31: return "no funciona correctamente (driver no cargó)";
+                case 32: return "el servicio del driver está desactivado";
+                case 37: return "el driver falló al iniciar";
+                case 39: return "driver dañado o ausente";
+                case 43: return "Windows lo detuvo porque informó problemas";
+                case 45: return "no está conectado actualmente";
+                case 52: return "driver sin firma digital válida";
+                default: return "código de error " + c;
+            }
+        }
+
+        public static List<AuditItem> Devices(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Dispositivos con error (Administrador de dispositivos)";
+            try
+            {
+                List<string> bad = new List<string>();
+                List<string> benign = new List<string>();
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT Name, PNPDeviceID, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE ConfigManagerErrorCode <> 0"))
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        if (cancelled()) break;
+                        int code = (int)Num(o, "ConfigManagerErrorCode", 0);
+                        string n = Str(o, "Name");
+                        if (n.Length == 0) n = Str(o, "PNPDeviceID");
+                        string line = "• " + n + " — " + PnpCodeText(code) + " (código " + code + ")";
+                        if (code == 22 || code == 45) benign.Add(line); else bad.Add(line);
+                    }
+                if (bad.Count > 0)
+                {
+                    string det = string.Join("\n", bad.GetRange(0, Math.Min(12, bad.Count)).ToArray());
+                    if (bad.Count > 12) det += "\n... y " + (bad.Count - 12) + " más.";
+                    det += "\nQué hacer: abre el Administrador de dispositivos (Win+X), busca los marcados con ⚠ e instala o reinstala el driver del fabricante. Si es un periférico que ya no usas, puedes desinstalarlo.";
+                    if (benign.Count > 0) det += "\nAdemás hay " + benign.Count + " dispositivo(s) desactivados o desconectados (normal).";
+                    l.Add(AuditItem.Warn(title, bad.Count + " DISPOSITIVO(S) CON PROBLEMAS", det));
+                }
+                else if (benign.Count > 0)
+                    l.Add(AuditItem.Info(title, "SIN ERRORES (" + benign.Count + " DESACTIVADO/S)", string.Join("\n", benign.GetRange(0, Math.Min(8, benign.Count)).ToArray()) + "\nSon dispositivos desactivados a mano o desconectados: no es un problema."));
+                else
+                    l.Add(AuditItem.Ok(title, "TODOS LOS DISPOSITIVOS FUNCIONAN", "Ningún dispositivo reporta errores de driver o de hardware."));
+            }
+            catch (Exception ex) { l.Add(Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- Salud física de los discos ----------------
+        public static List<AuditItem> Disks(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Salud del disco";
+            try
+            {
+                ManagementScope sc = new ManagementScope(@"\\.\root\Microsoft\Windows\Storage");
+                sc.Connect();
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(sc, new ObjectQuery("SELECT * FROM MSFT_PhysicalDisk")))
+                    foreach (ManagementObject d in s.Get())
+                    {
+                        if (cancelled()) break;
+                        string name = Str(d, "FriendlyName");
+                        long media = Num(d, "MediaType", 0);
+                        long bus = Num(d, "BusType", 0);
+                        long health = Num(d, "HealthStatus", 5);
+                        long size = Num(d, "Size", -1);
+                        string kind = bus == 17 ? "NVMe" : media == 4 ? "SSD" : media == 3 ? "HDD" : bus == 7 ? "USB" : "Disco";
+                        bool hdd = media == 3;
+
+                        long wear = -1, temp = -1, tempMax = -1, rdErr = -1, rdUnc = -1, wrErr = -1, wrUnc = -1, hours = -1;
+                        try
+                        {
+                            foreach (ManagementObject r in d.GetRelated("MSFT_StorageReliabilityCounter"))
+                            {
+                                wear = Num(r, "Wear", -1);
+                                temp = Num(r, "Temperature", -1);
+                                tempMax = Num(r, "TemperatureMax", -1);
+                                rdErr = Num(r, "ReadErrorsTotal", -1);
+                                rdUnc = Num(r, "ReadErrorsUncorrected", -1);
+                                wrErr = Num(r, "WriteErrorsTotal", -1);
+                                wrUnc = Num(r, "WriteErrorsUncorrected", -1);
+                                hours = Num(r, "PowerOnHours", -1);
+                                break;
+                            }
+                        }
+                        catch (Exception ex) { logErr("Contadores de fiabilidad de " + name + ": " + ex.Message); }
+
+                        List<string> problems = new List<string>();
+                        if (health == 1) problems.Add("Windows marca el disco con ADVERTENCIA de salud");
+                        if (health == 2) problems.Add("Windows marca el disco como NO SALUDABLE");
+                        if (wear >= 80) problems.Add("desgaste del " + wear + " % de su vida útil");
+                        if (temp > 0 && temp >= (hdd ? 50 : 60)) problems.Add("temperatura alta (" + temp + " °C)");
+                        if (rdUnc > 0) problems.Add(rdUnc + " errores de lectura no corregidos");
+                        if (wrUnc > 0) problems.Add(wrUnc + " errores de escritura no corregidos");
+
+                        string det = kind + (size > 0 ? " de " + U.Fmt(size) : "") +
+                            ". Salud: " + (health == 0 ? "correcta" : health == 1 ? "advertencia" : health == 2 ? "mala" : "desconocida") +
+                            ". Desgaste: " + (wear >= 0 ? wear + " %" : "n/d") +
+                            ". Temperatura: " + (temp > 0 ? temp + " °C" : "n/d") + (tempMax > 0 ? " (máx. registrada " + tempMax + " °C)" : "") +
+                            ". Errores lectura/escritura: " + (rdErr >= 0 ? rdErr.ToString() : "n/d") + " / " + (wrErr >= 0 ? wrErr.ToString() : "n/d") +
+                            " (no corregidos: " + (rdUnc >= 0 ? rdUnc.ToString() : "n/d") + " / " + (wrUnc >= 0 ? wrUnc.ToString() : "n/d") + ")" +
+                            ". Horas encendido: " + (hours >= 0 ? hours.ToString("N0") : "n/d") + ".";
+                        string t = title + " · " + name;
+                        if (problems.Count > 0)
+                            l.Add(AuditItem.Warn(t, string.Join(", ", problems.ToArray()).ToUpperInvariant(),
+                                det + "\nQué hacer: haz copia de seguridad de lo importante cuanto antes. Si es temperatura, mejora el flujo de aire o pon un disipador al NVMe. Si son errores o desgaste, planifica reemplazar el disco y revisa cables SATA/USB."));
+                        else
+                            l.Add(AuditItem.Ok(t, "SIN PROBLEMAS DETECTADOS", det + (wear < 0 && temp < 0 ? " (El controlador no expone contadores de fiabilidad: es habitual en discos USB y algunos RAID.)" : "")));
+                    }
+                if (l.Count == 0) l.Add(AuditItem.Info(title, "SIN DISCOS", "Windows Storage no devolvió discos físicos."));
+            }
+            catch (Exception ex) { l.Add(Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- Eventos críticos de los últimos 30 días ----------------
+        const string Last30 = "TimeCreated[timediff(@SystemTime) <= 2592000000]";
+        const int MaxEvents = 5000;
+
+        static void CountEvents(string xpath, Func<bool> cancelled, out int count, out DateTime last)
+        {
+            count = 0;
+            last = DateTime.MinValue;
+            EventLogQuery q = new EventLogQuery("System", PathType.LogName, xpath);
+            q.ReverseDirection = true;   // el primero es el más reciente
+            using (EventLogReader r = new EventLogReader(q))
+            {
+                EventRecord rec;
+                while ((rec = r.ReadEvent()) != null)
+                {
+                    using (rec)
+                    {
+                        if (count == 0 && rec.TimeCreated.HasValue) last = rec.TimeCreated.Value;
+                    }
+                    count++;
+                    if (count >= MaxEvents) break;
+                    if ((count & 63) == 0 && cancelled()) throw new OperationCanceledException();
+                }
+            }
+        }
+
+        public static List<AuditItem> Events(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            string[] titles = {
+                "Apagados inesperados (Kernel-Power 41)",
+                "Errores de hardware (WHEA-Logger)",
+                "Reinicios del driver de video (Display 4101)",
+                "Pantallazos azules (BugCheck 1001)",
+                "Errores de disco (Disk 7 / 11 / 51 / 153)"
+            };
+            string[] queries = {
+                "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and " + Last30 + "]]",
+                "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and " + Last30 + "]]",
+                "*[System[Provider[@Name='Display'] and (EventID=4101) and " + Last30 + "]]",
+                "*[System[(Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] or Provider[@Name='BugCheck']) and (EventID=1001) and " + Last30 + "]]",
+                "*[System[Provider[@Name='disk'] and (EventID=7 or EventID=11 or EventID=51 or EventID=153) and " + Last30 + "]]"
+            };
+            string[] advice = {
+                "El equipo se apagó o reinició sin cerrar Windows. Si fueron cortes de luz o apagados con el botón, ignóralo. Si pasa jugando: suele ser la fuente (PSU) insuficiente, temperatura, o un overclock/undervolt inestable.",
+                "El hardware informó errores (CPU, RAM, PCIe). Unos pocos \"corregidos\" pueden ser normales; muchos o \"fatales\" suelen indicar overclock / XMP / undervolt inestable o un componente fallando. Prueba volver la BIOS a valores por defecto y comparar.",
+                "El driver de la GPU dejó de responder y Windows lo reinició (pantalla negra o tirón). Causas típicas: overclock de GPU, driver dañado (reinstálalo limpio con DDU) o temperatura alta.",
+                "Windows tuvo pantallazos azules. Los minidumps están en C:\\Windows\\Minidump: analízalos con WhoCrashed o BlueScreenView ANTES de usar la limpieza de temporales de la pestaña 3, que los borra.",
+                "El disco reportó errores de lectura, bloques dañados o reintentos de E/S. Haz copia de seguridad, revisa el cable SATA/USB y mira la sección \"Salud del disco\"."
+            };
+
+            for (int i = 0; i < titles.Length; i++)
+            {
+                if (cancelled())
+                {
+                    l.Add(AuditItem.Info(titles[i], "ANÁLISIS DETENIDO", "Se canceló antes de revisar este grupo de eventos."));
+                    continue;
+                }
+                try
+                {
+                    int count; DateTime last;
+                    CountEvents(queries[i], cancelled, out count, out last);
+                    if (count == 0)
+                        l.Add(AuditItem.Ok(titles[i], "SIN EVENTOS EN 30 DÍAS", "No se registraron eventos de este tipo en el último mes."));
+                    else
+                        l.Add(AuditItem.Warn(titles[i], (count >= MaxEvents ? MaxEvents + "+" : count.ToString()) + " EN 30 DÍAS · ÚLTIMO " + last.ToString("dd/MM/yyyy HH:mm"), advice[i]));
+                }
+                catch (OperationCanceledException)
+                {
+                    l.Add(AuditItem.Info(titles[i], "ANÁLISIS DETENIDO", "Se canceló mientras se contaban estos eventos."));
+                }
+                catch (Exception ex) { l.Add(Fail(titles[i], ex, logErr)); }
+            }
+            return l;
+        }
+    }
+
+    // ========================================================================
+    //  Auditoría de registro y persistencia (pestaña 7) - SOLO LECTURA
+    // ========================================================================
+    static class SecAudit
+    {
+        const string WhatToDoStartup = "Qué hacer: si no reconoces el programa, busca el archivo, analízalo con Defender (clic derecho > Examinar) o en virustotal.com y, si sobra, desactívalo desde «Programas de Inicio» en la pestaña 3. No borres entradas a ciegas.";
+
+        static RegistryKey OpenKey(string hive, string sub)
+        {
+            RegistryKey b = RegistryKey.OpenBaseKey(hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser, RegistryView.Registry64);
+            try { return b.OpenSubKey(sub, false); }
+            finally { b.Dispose(); }
+        }
+
+        static string RawStr(RegistryKey k, string name)
+        {
+            object o = k.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            return o == null ? null : Convert.ToString(o);
+        }
+
+        static string Lower(string s) { return Environment.ExpandEnvironmentVariables(s ?? "").Trim().ToLowerInvariant(); }
+
+        static string Dir(string p) { return (p ?? "").TrimEnd('\\').ToLowerInvariant() + "\\"; }
+
+        static string UserProfile { get { return Dir(Environment.GetEnvironmentVariable("USERPROFILE")); } }
+
+        // Extrae el ejecutable de una línea de comando ("C:\x\a.exe" -arg  /  C:\x\a.exe -arg)
+        static string ExePart(string cmd)
+        {
+            string c = Environment.ExpandEnvironmentVariables(cmd ?? "").Trim();
+            if (c.StartsWith("\""))
+            {
+                int q = c.IndexOf('"', 1);
+                return q > 1 ? c.Substring(1, q - 1) : c.Trim('"');
+            }
+            Match m = Regex.Match(c, @"^(.+?\.(exe|com|bat|cmd|vbs|vbe|js|jse|wsf|ps1|scr|lnk))(\s|$)", RegexOptions.IgnoreCase);
+            if (m.Success) return m.Groups[1].Value;
+            int sp = c.IndexOf(' ');
+            return sp > 0 ? c.Substring(0, sp) : c;
+        }
+
+        // ---------------- Run / RunOnce ----------------
+        public static List<AuditItem> RunKeys(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            string[,] locs = {
+                { "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run" },
+                { "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" },
+                { "HKLM", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" },
+                { "HKLM", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce" },
+                { "HKCU", @"Software\Microsoft\Windows\CurrentVersion\Run" },
+                { "HKCU", @"Software\Microsoft\Windows\CurrentVersion\RunOnce" },
+                { "HKCU", @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" },
+                { "HKCU", @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce" }
+            };
+            string temp = Dir(Path.GetTempPath());
+            string roaming = Dir(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+            string downloads = UserProfile + "downloads\\";
+            List<string> all = new List<string>();
+            int warned = 0;
+
+            for (int i = 0; i < locs.GetLength(0); i++)
+            {
+                if (cancelled()) break;
+                string hive = locs[i, 0], sub = locs[i, 1];
+                string where = hive + "\\" + sub.Replace(@"Microsoft\Windows\CurrentVersion\", "…\\");
+                try
+                {
+                    using (RegistryKey k = OpenKey(hive, sub))
+                    {
+                        if (k == null) continue;
+                        foreach (string name in k.GetValueNames())
+                        {
+                            string raw = RawStr(k, name) ?? "";
+                            if (raw.Trim().Length == 0) continue;
+                            string disp = name.Length > 0 ? name : "(predeterminado)";
+                            all.Add("• " + disp + "  [" + where + "]");
+
+                            string cmd = Lower(raw);
+                            string exe = ExePart(raw);
+                            List<string> reasons = new List<string>();
+                            bool strong = false;
+                            if (cmd.Contains(temp) || cmd.Contains("\\temp\\") || cmd.Contains("%temp%")) reasons.Add("se ejecuta desde una carpeta temporal");
+                            if (cmd.Contains(roaming)) reasons.Add("se ejecuta desde %APPDATA% (Roaming)");
+                            if (cmd.Contains(downloads) || cmd.Contains("\\downloads\\")) reasons.Add("se ejecuta desde la carpeta Descargas");
+                            if (cmd.Contains("\\users\\public\\")) reasons.Add("se ejecuta desde C:\\Users\\Public");
+                            if (Regex.IsMatch(cmd, @"\.(vbs|vbe|js|jse|wsf|wsh|ps1|bat|cmd)\b")) { reasons.Add("lanza un script (.vbs/.js/.ps1/.bat...)"); strong = true; }
+                            if (Regex.IsMatch(cmd, @"\b(wscript|cscript|mshta)(\.exe)?\b")) { reasons.Add("usa un intérprete de scripts (wscript/cscript/mshta)"); strong = true; }
+                            if (Regex.IsMatch(cmd, @"powershell(\.exe)?\b.*\s-(e|en|enc|encodedcommand)\s", RegexOptions.IgnoreCase)) { reasons.Add("ejecuta PowerShell con un comando codificado"); strong = true; }
+
+                            string t = "Inicio automático · " + disp;
+                            string detail = "Ubicación: " + hive + "\\" + sub + "\nComando: " + raw + "\n";
+                            if (reasons.Count > 0)
+                            {
+                                warned++;
+                                string meaning = strong
+                                    ? "Qué significa: arrancar scripts al iniciar sesión es una técnica muy usada por malware, aunque algunas herramientas legítimas (scripts propios, utilidades de empresa) también lo hacen."
+                                    : "Qué significa: es inusual, revísalo. Los programas instalados normalmente arrancan desde Program Files o %LOCALAPPDATA%; algunas apps portables o actualizadores legítimos sí usan estas carpetas.";
+                                l.Add(AuditItem.Warn(t, (strong ? "SOSPECHOSO: " : "INUSUAL: ") + string.Join(", ", reasons.ToArray()).ToUpperInvariant(),
+                                    detail + meaning + "\n" + WhatToDoStartup));
+                            }
+                            else if (exe.IndexOf('\\') >= 0 && !File.Exists(exe))
+                            {
+                                l.Add(AuditItem.Info(t, "APUNTA A UN ARCHIVO QUE NO EXISTE",
+                                    detail + "Suele ser un resto de un programa desinstalado: no hace daño, solo falla en silencio al iniciar. Puedes desactivarlo desde «Programas de Inicio» en la pestaña 3."));
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) { logErr("Run/RunOnce " + hive + "\\" + sub + ": " + ex.Message); }
+            }
+
+            string summary = all.Count == 0 ? "No hay entradas en Run ni RunOnce." :
+                string.Join("\n", all.GetRange(0, Math.Min(25, all.Count)).ToArray()) + (all.Count > 25 ? "\n... y " + (all.Count - 25) + " más." : "");
+            AuditItem head = warned == 0
+                ? AuditItem.Ok("Programas de inicio en el registro (Run / RunOnce)", all.Count + " ENTRADA(S), NINGUNA SOSPECHOSA", summary)
+                : AuditItem.Warn("Programas de inicio en el registro (Run / RunOnce)", all.Count + " ENTRADA(S), " + warned + " PARA REVISAR", summary);
+            l.Insert(0, head);
+            return l;
+        }
+
+        // ---------------- Winlogon ----------------
+        public static List<AuditItem> Winlogon(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Winlogon (Shell y Userinit)";
+            const string wl = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+            try
+            {
+                string win = Dir(Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows");
+                List<string> probs = new List<string>();
+                List<string> vals = new List<string>();
+
+                string shell = null, userinit = null, userShell = null;
+                using (RegistryKey k = OpenKey("HKLM", wl))
+                    if (k != null) { shell = RawStr(k, "Shell"); userinit = RawStr(k, "Userinit"); }
+                using (RegistryKey k = OpenKey("HKCU", wl))
+                    if (k != null) userShell = RawStr(k, "Shell");
+
+                vals.Add("HKLM Shell = " + (shell ?? "(no existe)"));
+                vals.Add("HKLM Userinit = " + (userinit ?? "(no existe)"));
+                if (userShell != null) vals.Add("HKCU Shell = " + userShell);
+
+                string sh = Lower(shell);
+                if (sh.Length > 0 && sh != "explorer.exe" && sh != win + "explorer.exe")
+                    probs.Add("Shell no es explorer.exe");
+                if (userShell != null)
+                {
+                    string us = Lower(userShell);
+                    if (us.Length > 0 && us != "explorer.exe" && us != win + "explorer.exe")
+                        probs.Add("hay un Shell distinto definido solo para tu usuario (HKCU)");
+                }
+
+                string ui = Lower(userinit);
+                List<string> parts = new List<string>();
+                foreach (string p in ui.Split(',')) if (p.Trim().Length > 0) parts.Add(p.Trim().Trim('"'));
+                string expected = win + "system32\\userinit.exe";
+                bool uiOk = parts.Count == 1 && (parts[0] == expected || parts[0] == "userinit.exe" || parts[0] == "userinit");
+                if (ui.Length > 0 && !uiOk) probs.Add(parts.Count > 1 ? "Userinit ejecuta programas adicionales" : "Userinit no apunta a userinit.exe");
+
+                string detail = string.Join("\n", vals.ToArray()) + "\n";
+                if (probs.Count == 0)
+                    l.Add(AuditItem.Ok(title, "VALORES CORRECTOS", detail + "Windows inicia el escritorio de la forma estándar."));
+                else
+                    l.Add(AuditItem.Warn(title, string.Join(", ", probs.ToArray()).ToUpperInvariant(),
+                        detail + "Qué significa: Winlogon decide qué se ejecuta al iniciar sesión. Lo esperado es Shell = explorer.exe y Userinit = C:\\Windows\\system32\\userinit.exe, (con la coma). Un valor distinto puede ser un reemplazo de escritorio que instalaste a propósito (modo kiosco, shells alternativos) o una técnica de persistencia de malware.\nQué hacer: si no instalaste nada de eso, analiza el equipo con Defender (examen sin conexión) antes de corregir los valores a mano."));
+            }
+            catch (Exception ex) { l.Add(Diag.Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- Image File Execution Options ----------------
+        static readonly string[] KnownDebuggers = { "procexp", "systeminformer", "processhacker", "vsjitdebugger" };
+
+        public static List<AuditItem> Ifeo(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Image File Execution Options (Debugger)";
+            string[] roots = {
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+            };
+            int total = 0;
+            try
+            {
+                foreach (string root in roots)
+                {
+                    using (RegistryKey k = OpenKey("HKLM", root))
+                    {
+                        if (k == null) continue;
+                        foreach (string sub in k.GetSubKeyNames())
+                        {
+                            if (cancelled()) break;
+                            try
+                            {
+                                using (RegistryKey s = k.OpenSubKey(sub, false))
+                                {
+                                    if (s == null) continue;
+                                    string dbg = RawStr(s, "Debugger");
+                                    if (string.IsNullOrEmpty(dbg)) continue;
+                                    total++;
+                                    string low = dbg.ToLowerInvariant();
+                                    bool known = false;
+                                    foreach (string kd in KnownDebuggers) if (low.Contains(kd)) known = true;
+                                    string t = "IFEO · " + sub + (root.Contains("WOW6432Node") ? " (32 bits)" : "");
+                                    string det = "Al abrir " + sub + ", Windows ejecuta en su lugar: " + dbg + "\n";
+                                    if (known)
+                                        l.Add(AuditItem.Info(t, "REEMPLAZO CONOCIDO",
+                                            det + "Es lo que hacen Process Explorer, System Informer o Visual Studio cuando les pides reemplazar o depurar ese programa. Es normal si instalaste esa herramienta."));
+                                    else
+                                        l.Add(AuditItem.Warn(t, "DEBUGGER DESCONOCIDO",
+                                            det + "Qué significa: esta clave hace que un programa se abra a través de otro. Se usa legítimamente para depurar, pero también la usa malware para activarse o para bloquear antivirus y herramientas (apuntando a un archivo que no existe).\nQué hacer: si no lo configuraste tú, analiza el equipo con Defender. Para quitarlo hay que borrar el valor «Debugger» de esa clave en regedit (ApexWin no lo modifica)."));
+                                }
+                            }
+                            catch (Exception ex) { logErr("IFEO " + sub + ": " + ex.Message); }
+                        }
+                    }
+                }
+                if (total == 0)
+                    l.Add(AuditItem.Ok(title, "SIN REDIRECCIONES", "Ningún programa está configurado para abrirse a través de otro."));
+            }
+            catch (Exception ex) { l.Add(Diag.Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- AppInit_DLLs ----------------
+        public static List<AuditItem> AppInit(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            string[] roots = {
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows"
+            };
+            foreach (string root in roots)
+            {
+                string title = "AppInit_DLLs" + (root.Contains("WOW6432Node") ? " (32 bits)" : " (64 bits)");
+                try
+                {
+                    using (RegistryKey k = OpenKey("HKLM", root))
+                    {
+                        if (k == null) continue;
+                        string dlls = (RawStr(k, "AppInit_DLLs") ?? "").Trim();
+                        object lo = k.GetValue("LoadAppInit_DLLs");
+                        int load = lo == null ? 0 : Convert.ToInt32(lo);
+                        string det = "AppInit_DLLs = " + (dlls.Length > 0 ? dlls : "(vacío)") + "\nLoadAppInit_DLLs = " + load + "\n";
+                        if (dlls.Length == 0 && load != 1)
+                            l.Add(AuditItem.Ok(title, "DESACTIVADO", det + "Ninguna DLL se inyecta automáticamente en los programas."));
+                        else
+                            l.Add(AuditItem.Warn(title, dlls.Length > 0 ? "HAY DLLs CONFIGURADAS" : "MECANISMO HABILITADO (SIN DLLs)",
+                                det + "Qué significa: AppInit_DLLs carga esas DLL dentro de casi todos los programas con ventana. Es un mecanismo antiguo que hoy usan sobre todo malware y algunos programas viejos (ciertos antivirus o utilidades de teclado/ratón). Con Secure Boot activo, Windows lo ignora.\nQué hacer: si no reconoces la DLL, búscala y analízala con Defender o VirusTotal. ApexWin no modifica este valor."));
+                    }
+                }
+                catch (Exception ex) { l.Add(Diag.Fail(title, ex, logErr)); }
+            }
+            return l;
+        }
+
+        // ---------------- Exclusiones de Defender ----------------
+        static readonly string[] RiskyExt = { "exe", "dll", "ps1", "bat", "cmd", "vbs", "js", "scr", "com", "msi", "lnk", "hta" };
+        static readonly string[] RiskyProc = { "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "explorer.exe" };
+
+        public static List<AuditItem> DefenderExclusions(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Exclusiones de Microsoft Defender";
+            try
+            {
+                // Cada valor sale en Base64 (UTF-8) para no depender del code page de la consola
+                string ps = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; try { $p = Get-MpPreference; " +
+                            "function o($t,$v){ foreach($x in @($v)){ if($x){ Write-Output ($t + '|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$x))) } } }; " +
+                            "o 'P' $p.ExclusionPath; o 'E' $p.ExclusionExtension; o 'X' $p.ExclusionProcess; Write-Output 'OK|' } " +
+                            "catch { Write-Output ('ERR|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))) }";
+                string enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(ps));
+                int ec;
+                string outp = U.Run(U.SysExe(@"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + enc, 60000, out ec);
+
+                List<string> paths = new List<string>(), exts = new List<string>(), procs = new List<string>();
+                string err = null; bool ok = false;
+                foreach (string line in outp.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int bar = line.IndexOf('|');
+                    if (bar < 0) continue;
+                    string tag = line.Substring(0, bar).Trim();
+                    string val = "";
+                    if (bar + 1 < line.Length)
+                    {
+                        try { val = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(bar + 1).Trim())); }
+                        catch (FormatException) { val = line.Substring(bar + 1).Trim(); }
+                    }
+                    if (tag == "P") paths.Add(val);
+                    else if (tag == "E") exts.Add(val);
+                    else if (tag == "X") procs.Add(val);
+                    else if (tag == "OK") ok = true;
+                    else if (tag == "ERR") err = val;
+                }
+
+                if (!ok)
+                {
+                    if (err == null) err = ec == -2 ? "PowerShell no respondió en 60 segundos" : outp.Trim();
+                    logErr("Get-MpPreference: " + err);
+                    l.Add(AuditItem.Info(title, "NO SE PUDO LEER",
+                        "Defender no respondió (" + err + "). Es lo esperado si usas otro antivirus o si una ISO modificada quitó Defender: en ese caso las exclusiones se revisan en tu antivirus."));
+                    return l;
+                }
+
+                bool adminMsg = false;
+                foreach (List<string> lst in new List<string>[] { paths, exts, procs })
+                    foreach (string v in lst) if (v.StartsWith("N/A", StringComparison.OrdinalIgnoreCase)) adminMsg = true;
+                if (adminMsg)
+                {
+                    l.Add(AuditItem.Info(title, "REQUIERE ADMINISTRADOR", "Windows solo muestra las exclusiones a un Administrador. Reinicia ApexWin como Administrador y vuelve a analizar."));
+                    return l;
+                }
+
+                string up = UserProfile;
+                string win = Dir(Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows");
+                string pf = Dir(Environment.GetEnvironmentVariable("ProgramFiles") ?? @"C:\Program Files");
+                List<string> risky = new List<string>();
+                List<string> lines = new List<string>();
+
+                foreach (string p in paths)
+                {
+                    string lp = Dir(Lower(p));
+                    string why = null;
+                    if (lp.Length <= 4 || lp == "*\\") why = "excluye una unidad entera";
+                    else if (lp == win || lp == pf || lp == win + "system32\\") why = "excluye una carpeta del sistema completa";
+                    else if (lp.Contains("\\downloads\\") || lp.Contains("\\descargas\\")) why = "excluye Descargas";
+                    else if (lp.Contains("\\temp\\") || lp.Contains("\\tmp\\")) why = "excluye una carpeta temporal";
+                    else if (lp.Contains("\\users\\public\\")) why = "excluye la carpeta Public";
+                    else if (lp.StartsWith(up) || lp == up || lp.Contains("\\appdata\\")) why = "excluye una carpeta de tu perfil de usuario";
+                    lines.Add("• Carpeta: " + p + (why != null ? "   ⚠ " + why : ""));
+                    if (why != null) risky.Add(p + " (" + why + ")");
+                }
+                foreach (string e in exts)
+                {
+                    string le = e.Trim().TrimStart('*').TrimStart('.').ToLowerInvariant();
+                    bool bad = Array.IndexOf(RiskyExt, le) >= 0;
+                    lines.Add("• Extensión: " + e + (bad ? "   ⚠ tipo ejecutable" : ""));
+                    if (bad) risky.Add("." + le + " (tipo de archivo ejecutable)");
+                }
+                foreach (string x in procs)
+                {
+                    string lx = Lower(x);
+                    string why = null;
+                    if (Array.IndexOf(RiskyProc, Path.GetFileName(lx)) >= 0) why = "proceso del sistema usado por scripts";
+                    else if (lx.StartsWith(up) || lx.Contains("\\downloads\\") || lx.Contains("\\temp\\")) why = "proceso en carpeta de usuario";
+                    lines.Add("• Proceso: " + x + (why != null ? "   ⚠ " + why : ""));
+                    if (why != null) risky.Add(x + " (" + why + ")");
+                }
+
+                if (lines.Count == 0)
+                    l.Add(AuditItem.Ok(title, "SIN EXCLUSIONES", "Defender analiza todas las carpetas, extensiones y procesos."));
+                else if (risky.Count == 0)
+                    l.Add(AuditItem.Info(title, lines.Count + " EXCLUSIÓN(ES), NINGUNA DE RIESGO",
+                        string.Join("\n", lines.ToArray()) + "\nEs habitual excluir carpetas de juegos o de desarrollo para mejorar el rendimiento. Revisa que las reconozcas."));
+                else
+                    l.Add(AuditItem.Warn(title, risky.Count + " EXCLUSIÓN(ES) PARA REVISAR",
+                        string.Join("\n", lines.ToArray()) + "\nQué significa: Defender no analiza lo excluido. Excluir Descargas, Temp, tu perfil o tipos ejecutables deja abierta justo la puerta por la que suele entrar el malware (y algunos malware se agregan exclusiones solos). Puede haberlo hecho un programa o tú mismo para evitar un falso positivo.\nQué hacer: si no recuerdas haberla agregado, quítala en Seguridad de Windows > Protección antivirus y contra amenazas > Administrar la configuración > Exclusiones."));
+            }
+            catch (Exception ex) { l.Add(Diag.Fail(title, ex, logErr)); }
+            return l;
+        }
+
+        // ---------------- Archivo hosts ----------------
+        static readonly string[] MsDomains = { "microsoft.com", "windowsupdate", "windows.com", "windows.net", "msftncsi", "msftconnecttest", "live.com", "office.com", "xboxlive" };
+        static readonly string[] GameDomains = {
+            "riotgames", "riotcdn", "leagueoflegends", "playvalorant",
+            "steampowered", "steamcommunity", "steamstatic", "steamcontent", "steamserver", "valvesoftware"
+        };
+        static readonly string[] AvDomains = {
+            "kaspersky", "eset.com", "avast", "avg.com", "bitdefender", "malwarebytes", "norton", "mcafee", "sophos",
+            "trendmicro", "symantec", "f-secure", "avira", "virustotal", "emsisoft", "drweb", "pandasecurity"
+        };
+
+        // 0 = no crítico, 1 = Microsoft, 2 = juegos, 3 = antivirus
+        static int DomainKind(string host)
+        {
+            foreach (string c in AvDomains) if (host.Contains(c)) return 3;
+            foreach (string c in GameDomains) if (host.Contains(c)) return 2;
+            foreach (string c in MsDomains) if (host.Contains(c)) return 1;
+            return 0;
+        }
+        static readonly string[] UpdateOrAvMicrosoft = { "windowsupdate", "update.microsoft", "delivery.mp.microsoft", "wdcp", "wd.microsoft", "defender", "smartscreen", "msftncsi", "msftconnecttest" };
+
+        public static List<AuditItem> Hosts(Func<bool> cancelled, Action<string> logErr)
+        {
+            List<AuditItem> l = new List<AuditItem>();
+            const string title = "Archivo hosts";
+            try
+            {
+                string path = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows", @"System32\drivers\etc\hosts");
+                if (!File.Exists(path))
+                {
+                    l.Add(AuditItem.Info(title, "NO EXISTE", "No hay archivo hosts: Windows usa solo DNS. No es un problema."));
+                    return l;
+                }
+                List<string> custom = new List<string>();
+                List<string> critical = new List<string>();
+                bool hitsUpdateOrAv = false, hitsGames = false;
+                int n = 0;
+                foreach (string rawLine in File.ReadAllLines(path, Encoding.Default))
+                {
+                    if ((++n & 1023) == 0 && cancelled()) break;
+                    string line = rawLine;
+                    int hash = line.IndexOf('#');
+                    if (hash >= 0) line = line.Substring(0, hash);
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+                    string[] parts = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length < 2) continue;
+                    string ip = parts[0];
+                    bool onlyLocalhost = true;
+                    for (int i = 1; i < parts.Length; i++) if (!parts[i].Equals("localhost", StringComparison.OrdinalIgnoreCase)) onlyLocalhost = false;
+                    if (onlyLocalhost && (ip == "127.0.0.1" || ip == "::1")) continue;
+
+                    custom.Add(line);
+                    bool block = ip == "0.0.0.0" || ip.StartsWith("127.") || ip == "::1" || ip == "::";
+                    for (int i = 1; i < parts.Length; i++)
+                    {
+                        string h = parts[i].ToLowerInvariant();
+                        int kind = DomainKind(h);
+                        if (kind == 0) continue;
+                        critical.Add("• " + h + " → " + ip + (block ? "  (BLOQUEADO)" : "  (REDIRIGIDO)"));
+                        if (kind == 3) hitsUpdateOrAv = true;
+                        if (kind == 2) hitsGames = true;
+                        if (kind == 1) foreach (string u in UpdateOrAvMicrosoft) if (h.Contains(u)) hitsUpdateOrAv = true;
+                    }
+                }
+
+                if (custom.Count == 0)
+                {
+                    l.Add(AuditItem.Ok(title, "SIN ENTRADAS PERSONALIZADAS", "El archivo hosts solo tiene comentarios o las entradas por defecto de localhost."));
+                    return l;
+                }
+
+                string list = string.Join("\n", custom.GetRange(0, Math.Min(15, custom.Count)).ToArray()) + (custom.Count > 15 ? "\n... y " + (custom.Count - 15) + " línea(s) más." : "");
+                if (critical.Count == 0)
+                {
+                    l.Add(AuditItem.Info(title, custom.Count + " ENTRADA(S) PERSONALIZADA(S)",
+                        list + "\nNinguna afecta a Microsoft, juegos ni antivirus. Suelen ser bloqueadores de publicidad o entradas de desarrollo: revisa que las reconozcas."));
+                    return l;
+                }
+
+                string crit = string.Join("\n", critical.GetRange(0, Math.Min(20, critical.Count)).ToArray()) + (critical.Count > 20 ? "\n... y " + (critical.Count - 20) + " más." : "");
+                string meaning = "Qué significa: el archivo hosts tiene prioridad sobre el DNS. ";
+                if (hitsUpdateOrAv) meaning += "Bloquear Windows Update, Defender o un antivirus impide recibir parches y firmas de seguridad, y es algo que hace el malware para protegerse. ";
+                if (hitsGames) meaning += "Bloquear o redirigir Steam o Riot puede romper descargas, el inicio de sesión o el anticheat (Vanguard). ";
+                meaning += "Si solo bloqueaste telemetría de Microsoft a propósito (herramientas de privacidad o ISOs modificadas) es esperable, aunque a veces rompe la Store o Xbox.";
+                l.Add(AuditItem.Warn(title, critical.Count + " DOMINIO(S) CRÍTICO(S) " + (hitsUpdateOrAv ? "· INCLUYE ACTUALIZACIONES/ANTIVIRUS" : "AFECTADO(S)"),
+                    crit + "\n" + meaning + "\nQué hacer: si no lo hiciste tú, abre el Bloc de notas como Administrador, edita " + path + " y borra esas líneas (ApexWin no modifica el archivo)."));
+            }
+            catch (Exception ex) { l.Add(Diag.Fail(title, ex, logErr)); }
+            return l;
+        }
+    }
+
+    // ========================================================================
+    //  Ejecutor de auditorías por secciones (pestañas 6 y 7)
+    // ========================================================================
+    class AuditRunner
+    {
+        readonly Control owner;
+        readonly FlowLayoutPanel panel;
+        readonly RichTextBox log;
+        readonly List<AuditSection> sections;
+        volatile bool cancel;
+        volatile bool running;
+        public bool Started;
+        public Action StateChanged;
+
+        public AuditRunner(Control owner, FlowLayoutPanel panel, RichTextBox log, List<AuditSection> sections)
+        {
+            this.owner = owner; this.panel = panel; this.log = log; this.sections = sections;
+        }
+
+        public bool Running { get { return running; } }
+        public void Cancel() { cancel = true; }
+
+        void Post(Action a)
+        {
+            try { if (!owner.IsDisposed && owner.IsHandleCreated) owner.BeginInvoke(a); }
+            catch (Exception ex) { Debug.WriteLine("AuditRunner.Post: " + ex.Message); }
+        }
+
+        void Notify() { if (StateChanged != null) StateChanged(); }
+
+        public void Start()
+        {
+            if (running) return;
+            Started = true;
+            cancel = false;
+            running = true;
+            panel.Controls.Clear();
+            Label[] holders = new Label[sections.Count];
+            for (int i = 0; i < sections.Count; i++)
+            {
+                Label h = Ui.Lbl("⏳ Analizando: " + sections[i].Name + "...", 10f, Ui.Muted, true);
+                h.AutoSize = true;
+                h.Margin = new Padding(0, 0, 0, 10);
+                panel.Controls.Add(h);
+                holders[i] = h;
+            }
+            Notify();
+            Ui.Append(log, "Análisis iniciado (" + sections.Count + " secciones).");
+
+            Action<string> logErr = delegate(string s) { Ui.Append(log, "ERROR " + s); };
+            Func<bool> isCancelled = delegate { return cancel; };
+
+            Thread t = new Thread(delegate()
+            {
+                for (int i = 0; i < sections.Count; i++)
+                {
+                    AuditSection sec = sections[i];
+                    List<AuditItem> items;
+                    if (cancel)
+                    {
+                        items = new List<AuditItem>();
+                        items.Add(AuditItem.Info(sec.Name, "ANÁLISIS DETENIDO", "Pulsa «Re-analizar» para revisar esta sección."));
+                    }
+                    else
+                    {
+                        try { items = sec.Fn(isCancelled, logErr); }
+                        catch (Exception ex)
+                        {
+                            logErr(sec.Name + ": " + ex.Message);
+                            items = new List<AuditItem>();
+                            items.Add(AuditItem.Info(sec.Name, "NO SE PUDO VERIFICAR", ex.Message));
+                        }
+                    }
+                    Label holder = holders[i];
+                    List<AuditItem> res = items;
+                    Post(delegate { Replace(holder, res); });
+                }
+                Post(delegate
+                {
+                    running = false;
+                    Ui.Append(log, cancel ? "Análisis detenido por el usuario." : "Análisis completado.");
+                    Notify();
+                });
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void Replace(Label holder, List<AuditItem> items)
+        {
+            if (panel.IsDisposed) return;
+            int pos = panel.Controls.GetChildIndex(holder, false);
+            if (pos < 0) return;
+            int w = Math.Max(700, panel.ClientSize.Width - 40);
+            panel.SuspendLayout();
+            panel.Controls.Remove(holder);
+            holder.Dispose();
+            foreach (AuditItem it in items)
+            {
+                Panel card = Ui.AuditCard(it, w);
+                panel.Controls.Add(card);
+                panel.Controls.SetChildIndex(card, pos++);
+            }
+            panel.ResumeLayout();
         }
     }
 
@@ -1801,7 +3115,7 @@ namespace ApexWin
     }
 
     // ========================================================================
-    //  MODO 2: One-Shot (cierra apps + otros juegos abiertos, limpia y lanza)
+    //  MODO 2: One-Shot (cierra apps + otros juegos abiertos, pausa Wallpaper Engine y lanza)
     // ========================================================================
     static class OneShot
     {
@@ -1872,17 +3186,6 @@ namespace ApexWin
                 }
             }
 
-            long f = Cleaner.CleanDir(Cleaner.TempDir, 0, "*", true, false);
-            log("%TEMP% vaciado: " + U.Fmt(f) + " liberados (archivos en uso ignorados)");
-
-            log(Mem.Describe() + "   [antes]");
-            log(Mem.PurgeStandby() ? "Standby List purgada" : (U.IsAdmin() ? "No se pudo purgar la Standby List" : "Standby List omitida (requiere Administrador)"));
-            log(Mem.Describe() + "   [después]");
-
-            int ec;
-            U.Run("ipconfig.exe", "/flushdns", 8000, out ec);
-            log(ec == 0 ? "Caché DNS vaciada" : "Caché DNS omitida (servicio inactivo)");
-
             log("Lanzando: " + g.Name);
             Procs.LaunchUnelevated(g.Target, g.Args);
             log("Listo en " + sw.ElapsedMilliseconds + " ms. ApexWin se cierra ahora.");
@@ -1942,13 +3245,56 @@ namespace ApexWin
     // ========================================================================
     class MaintOptions
     {
-        public bool Close, Temp, Shaders, Web, Ram, Net, Relaunch;
+        public bool Close, Temp, Web, DoCache, Recycle, Ping, Relaunch;
     }
 
     static class Maint
     {
         static readonly string[] Browsers = { "chrome", "msedge", "brave", "opera", "firefox" };
         static readonly string[] RelaunchNames = { "chrome", "msedge", "brave", "opera", "firefox", "Discord", "lghub" };
+
+        // Vacía la caché de Delivery Optimization solo con el cmdlet oficial; si falla, se informa y NO se borran carpetas a mano.
+        static long CleanDeliveryOptimization(Action<string> log)
+        {
+            try
+            {
+                string ps = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
+                            "function sz { try { [int64](Get-DeliveryOptimizationPerfSnap).CacheSizeBytes } catch { -1 } }; " +
+                            "try { $b = sz; Delete-DeliveryOptimizationCache -Force; $a = sz; Write-Output ('OK|' + $b + '|' + $a) } " +
+                            "catch { Write-Output ('ERR|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.Exception.Message))) }";
+                string enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(ps));
+                int ec;
+                string outp = U.Run(U.SysExe(@"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + enc, 120000, out ec);
+                foreach (string line in outp.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string[] p = line.Trim().Split('|');
+                    if (p[0] == "OK" && p.Length >= 3)
+                    {
+                        long b, a;
+                        long.TryParse(p[1], out b); long.TryParse(p[2], out a);
+                        if (b >= 0 && a >= 0)
+                        {
+                            long freed = Math.Max(0, b - a);
+                            log("   Caché de Delivery Optimization vaciada: " + U.Fmt(freed));
+                            return freed;
+                        }
+                        log("   Caché de Delivery Optimization vaciada (Windows no informó el tamaño).");
+                        return 0;
+                    }
+                    if (p[0] == "ERR" && p.Length >= 2)
+                    {
+                        string msg;
+                        try { msg = Encoding.UTF8.GetString(Convert.FromBase64String(p[1])); }
+                        catch (Exception dex) { msg = p[1] + " (" + dex.Message + ")"; }
+                        log("   No se pudo vaciar la caché de Delivery Optimization: " + msg.Trim() + " (no se borró nada a mano)");
+                        return 0;
+                    }
+                }
+                log("   No se pudo vaciar la caché de Delivery Optimization (PowerShell código " + ec + "): " + outp.Trim() + " (no se borró nada a mano)");
+            }
+            catch (Exception ex) { log("   Error al vaciar la caché de Delivery Optimization: " + ex.Message + " (no se borró nada a mano)"); }
+            return 0;
+        }
 
         static long Do(Action<string> log, string label, string path, int days, string pat, bool rec, bool prot)
         {
@@ -2033,36 +3379,9 @@ namespace ApexWin
                 total += s;
             }
 
-            if (o.Shaders)
-            {
-                log("[3] Limpieza de caché de shaders...");
-                long s = 0;
-                string localLow = Path.Combine(Path.GetDirectoryName(local) ?? local, "LocalLow");
-                s += Do(log, "D3DSCache", Path.Combine(local, "D3DSCache"), 0, "*", true, false);
-                if (hw.HasAmd || !hw.Ready)
-                {
-                    foreach (string d in new string[] { "DxCache", "DxcCache", "GLCache", "OglCache", "VkCache" })
-                        s += Do(log, "AMD\\" + d, Path.Combine(local, @"AMD\" + d), 0, "*", true, false);
-                }
-                if (hw.HasNvidia || !hw.Ready)
-                {
-                    s += Do(log, @"NVIDIA\DXCache", Path.Combine(local, @"NVIDIA\DXCache"), 0, "*", true, false);
-                    s += Do(log, @"NVIDIA\GLCache", Path.Combine(local, @"NVIDIA\GLCache"), 0, "*", true, false);
-                    s += Do(log, @"LocalLow\NVIDIA\DXCache", Path.Combine(localLow, @"NVIDIA\PerDriverVersion\DXCache"), 0, "*", true, false);
-                    s += Do(log, @"LocalLow\NVIDIA\GLCache", Path.Combine(localLow, @"NVIDIA\PerDriverVersion\GLCache"), 0, "*", true, false);
-                }
-                if (!hw.HasAmd && !hw.HasNvidia || hw.Gpu.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    s += Do(log, @"LocalLow\Intel\ShaderCache", Path.Combine(localLow, @"Intel\ShaderCache"), 0, "*", true, false);
-                }
-                log("   GPU detectada: " + hw.Gpu);
-                log("   Subtotal shaders: " + U.Fmt(s));
-                total += s;
-            }
-
             if (o.Web)
             {
-                log("[4] Limpieza de caché web de Steam y Discord (se protege userdata, cfg, cookies y sesiones)...");
+                log("[3] Limpieza de caché web de Steam y Discord (se protege userdata, cfg, cookies y sesiones)...");
                 long s = 0;
                 s += Do(log, "Steam htmlcache", Path.Combine(local, @"Steam\htmlcache"), 0, "*", true, true);
                 if (steamPath != null)
@@ -2077,13 +3396,15 @@ namespace ApexWin
                 total += s;
             }
 
-            if (o.Ram)
+            if (o.DoCache)
             {
-                log("[5] Standby List de RAM y Papelera de reciclaje...");
-                log("   Antes:   " + Mem.Describe());
-                bool ok = Mem.PurgeStandby();
-                Thread.Sleep(400);
-                log("   Después: " + Mem.Describe() + (ok ? "" : (U.IsAdmin() ? "   (la purga falló)" : "   (requiere Administrador)")));
+                log("[4] Caché de Delivery Optimization (Delete-DeliveryOptimizationCache -Force)...");
+                total += CleanDeliveryOptimization(log);
+            }
+
+            if (o.Recycle)
+            {
+                log("[5] Vaciando la Papelera de reciclaje...");
                 long rb = 0;
                 try
                 {
@@ -2091,20 +3412,15 @@ namespace ApexWin
                     info.cbSize = Marshal.SizeOf(typeof(Native.SHQUERYRBINFO));
                     if (Native.SHQueryRecycleBin(null, ref info) == 0) rb = info.i64Size;
                     Native.SHEmptyRecycleBin(IntPtr.Zero, null, 7);
+                    log("   Papelera vaciada: " + U.Fmt(rb));
+                    total += rb;
                 }
-                catch { }
-                log("   Papelera vaciada: " + U.Fmt(rb));
-                total += rb;
+                catch (Exception ex) { log("   No se pudo vaciar la Papelera: " + ex.Message); }
             }
 
-            if (o.Net)
+            if (o.Ping)
             {
-                log("[6] Red: DNS, ARP y test de ping...");
-                int ec;
-                U.Run("ipconfig.exe", "/flushdns", 8000, out ec);
-                log("   ipconfig /flushdns: " + (ec == 0 ? "OK" : "omitido (servicio DNS inactivo)"));
-                U.Run("arp.exe", "-d *", 8000, out ec);
-                log("   arp -d *: " + (ec == 0 ? "OK" : (U.IsAdmin() ? "omitido (sin entradas o adaptador sin cambios)" : "omitido (requiere Administrador)")));
+                log("[6] Test de conexión (ping a 1.1.1.1, solo diagnóstico)...");
                 try
                 {
                     long sum = 0; int okc = 0;
@@ -2157,40 +3473,30 @@ namespace ApexWin
         public static List<Tweak> Build()
         {
             List<Tweak> l = new List<Tweak>();
-            l.Add(T(2, "Desactivar Telemetría de Windows y tareas de diagnóstico", "Directivas de telemetría, DiagTrack, CEIP, Compatibility Appraiser...", Telemetry,
+            l.Add(T(2, "Desactivar Telemetría de Windows y tareas de diagnóstico", "Directivas de telemetría, DiagTrack, CEIP, Compatibility Appraiser... Efecto real: más privacidad y menos tareas en segundo plano. No sube los FPS.", Telemetry,
                 delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", -1) == 0; }, true, false, true));
-            l.Add(T(3, "Desactivar Xbox Game Bar, Game DVR y capturas en segundo plano", "No afecta a los juegos ni a Xbox/Game Pass.", GameBar,
+            l.Add(T(3, "Desactivar Xbox Game Bar, Game DVR y capturas en segundo plano", "Apaga la grabación en segundo plano (que sí consume GPU y disco mientras juegas) y la Game Bar. No afecta a los juegos ni a Xbox/Game Pass.", GameBar,
                 delegate { return RegTool.ReadDword(HKCU, @"System\GameConfigStore", "GameDVR_Enabled", 1) == 0 && RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 1) == 0; }, false, false, true));
-            l.Add(T(4, "Desactivar Widgets, Copilot, Bing en Inicio y sugerencias/anuncios", "Directivas de usuario; reversible.", Widgets,
+            l.Add(T(4, "Desactivar Widgets, Copilot, Bing en Inicio y sugerencias/anuncios", "Menos procesos de fondo y nada de anuncios ni búsquedas web en Inicio. Directivas de usuario; reversible.", Widgets,
                 delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 1) == 0 && RegTool.ReadDword(HKCU, @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 0) == 1; }, false, false, true));
-            l.Add(T(5, "Servicios no esenciales en modo Manual (sin tocar Defender / TPM / VBS / anticheats)", "Solo pasa de Automático a Manual; nunca borra ni deshabilita críticos.", Services,
-                CheckServices, true, false, true));
-            l.Add(T(6, "Efectos visuales para máximo rendimiento (manteniendo fuentes legibles)", "Mantiene el suavizado ClearType y las miniaturas.", Visual,
-                delegate { return RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", 0) == 3 && RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1) == 0; }, false, false, true));
-            l.Add(T(7, "Modo de Juego nativo + Network Throttling + Prioridad MMCSS para juegos", "AutoGameMode activo, NetworkThrottlingIndex = FFFFFFFF, SystemResponsiveness = 10 y prioridad High para Games.", GameMode,
-                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", 0) == -1 && RegTool.ReadDword(HKLM, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "GPU Priority", 0) == 8; }, false, false, true));
-            l.Add(T(8, "Desactivar Delivery Optimization P2P (evita subir updates al jugar)", "Directiva DODownloadMode = 0 (descarga solo desde Microsoft, sin P2P).", DeliveryOpt,
+            l.Add(T(5, "(Opcional) Efectos visuales para máximo rendimiento (manteniendo fuentes legibles)", "Efecto real: quita animaciones, transparencias y sombras; la interfaz responde más rápido y el escritorio usa algo menos de GPU, sobre todo en equipos modestos. No sube los FPS dentro del juego. Contra: Windows se ve más simple. Mantiene ClearType y miniaturas.", Visual,
+                delegate { return RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", 0) == 3 && RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1) == 0; }, false, false, false));
+            l.Add(T(6, "Desactivar Delivery Optimization P2P (evita subir updates al jugar)", "Directiva DODownloadMode = 0: Windows deja de subir actualizaciones a otros equipos por tu conexión (sube latencia y ping). Descarga solo desde Microsoft.", DeliveryOpt,
                 delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", -1) == 0; }, true, false, true));
-            l.Add(T(9, "(Opcional) Desactivar apps en segundo plano (puede afectar notificaciones Store)", "GlobalUserDisabled = 1 y directiva AppPrivacy LetAppsRunInBackground = 2.", BackgroundApps,
+            l.Add(T(7, "(Opcional) Desactivar apps en segundo plano de la Store", "Efecto real: las apps de la Store (Teléfono, Correo, Xbox...) dejan de correr en segundo plano: menos procesos y algo menos de RAM/CPU en reposo. Contra: esas apps no muestran notificaciones ni sincronizan hasta que las abras.", BackgroundApps,
                 delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 0) == 2; }, true, false, false));
-            l.Add(T(10, "(Opcional) Mouse sin aceleración (precisión 1:1 — requiere cerrar sesión)", "MouseSpeed, MouseThreshold1 y MouseThreshold2 = \"0\" (REG_SZ). Reversible.", MouseNoAccel,
+            l.Add(T(8, "(Opcional) Mouse sin aceleración (precisión 1:1 — requiere cerrar sesión)", "Desactiva \"Mejorar la precisión del puntero\": el mismo movimiento de mano siempre mueve lo mismo el cursor. MouseSpeed, MouseThreshold1 y MouseThreshold2 = \"0\". Reversible.", MouseNoAccel,
                 delegate { return RegTool.ReadStr(HKCU, @"Control Panel\Mouse", "MouseSpeed", "1") == "0"; }, false, false, false));
-            l.Add(T(11, "(Opcional) Desactivar Power Throttling (solo PC de escritorio)", "Evita que Windows limite la frecuencia de CPU. Bloqueado en notebooks y mods.", PowerThrottling,
+            l.Add(T(9, "(Opcional) Desactivar Power Throttling (solo PC de escritorio)", "Efecto real: Windows deja de poner en modo ahorro (EcoQoS) a los programas en segundo plano; en CPUs híbridas (Intel 12.ª gen o posterior) no los manda a los núcleos de eficiencia. Contra: más consumo y temperatura; en CPUs sin núcleos E el efecto es mínimo. Bloqueado en notebooks y Windows modificados.", PowerThrottling,
                 delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 0) == 1; }, true, true, false));
-            l.Add(T(12, "(Opcional) Plan de energía Ultimate Performance", "Bloqueado en notebooks y en Windows modificados.", Ultimate,
-                delegate { int ec; string cur = U.Run("powercfg.exe", "/getactivescheme", 5000, out ec); return cur.IndexOf("Ultimate", StringComparison.OrdinalIgnoreCase) >= 0 || cur.IndexOf("Máximo", StringComparison.OrdinalIgnoreCase) >= 0; }, true, true, false));
-            l.Add(T(13, "(Opcional) Desactivar hibernación e Inicio rápido", "Bloqueado en notebooks y en Windows modificados.", Hibernate,
+            l.Add(T(10, "(Opcional) Desactivar hibernación e Inicio rápido", "Libera el archivo hiberfil.sys (varios GB) y evita que el Inicio rápido arrastre problemas de drivers entre reinicios. Bloqueado en notebooks y en Windows modificados.", Hibernate,
                 delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", 1) == 0; }, true, true, false));
-            l.Add(T(14, "(Opcional) Win32PrioritySeparation = 0x26 (prioridad a app en primer plano)", "Ajuste del planificador de CPU para dar prioridad a la ventana activa.", Win32Priority,
-                delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 2) == 0x26; }, true, false, false));
-            l.Add(T(15, "(Opcional) Activar HAGS (HwSchMode = 2 — requiere GPU compatible y reinicio)", "Programación de GPU acelerada por hardware. Conviene probar antes/después en juegos reales.", Hags,
-                delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 1) == 2; }, true, false, false));
-            l.Add(T(16, "Desactivar segundo plano en Chrome / Edge / Brave (directivas)", "Evita que Chrome, Edge (incluido Startup Boost) y Brave sigan activos tras cerrarlos. Reversible.", BrowserBackground,
+            l.Add(T(11, "Desactivar segundo plano en Chrome / Edge / Brave (directivas)", "Evita que Chrome, Edge (incluido Startup Boost) y Brave sigan consumiendo RAM y CPU después de cerrarlos. Reversible.", BrowserBackground,
                 delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled", -1) == 0 && RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled", -1) == 0; }, false, false, true));
-            l.Add(T(17, "Desactivar aceleración GPU web en Steam (reduce consumo en segundo plano)", "H264HWAccel, GPUAccelWebViewsV3 y SmoothScrollWebViews = 0 en HKCU\\Software\\Valve\\Steam. Reversible.", SteamGpuAccel,
-                delegate { return RegTool.ReadDword(HKCU, @"Software\Valve\Steam", "GPUAccelWebViewsV3", 1) == 0 && RegTool.ReadDword(HKCU, @"Software\Valve\Steam", "H264HWAccel", 1) == 0; }, false, false, true));
-            l.Add(T(18, "(Opcional) Desactivar MPO (Multi-Plane Overlay — Dwm\\OverlayTestMode = 5)", "Puede eliminar parpadeos o micro-tirones al hacer Alt+Tab. Requiere reinicio; reversible.", DisableMpo,
-                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 0) == 5; }, false, false, false));
+            l.Add(T(12, "No instalar drivers automáticamente desde Windows Update", "Directiva ExcludeWUDriversInQualityUpdate = 1: Windows Update deja de reemplazar tus drivers de GPU/chipset por versiones genéricas o viejas. Los drivers se actualizan desde la web del fabricante. Reversible.", NoWuDrivers,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 0) == 1; }, false, false, true));
+            l.Add(T(13, "(Opcional) Desactivar la suspensión selectiva USB (solo PC de escritorio)", "En el plan de energía activo: Windows deja de suspender puertos USB inactivos, lo que corrige cortes o demoras de mouse, teclado, auriculares e interfaces de audio USB. Contra: sube un poco el consumo en reposo. Bloqueado en notebooks. Reversible.", UsbSuspend,
+                CheckUsbSuspend, false, true, false));
             return l;
         }
 
@@ -2231,8 +3537,6 @@ namespace ApexWin
         static void GameBar(Action<string> log)
         {
             RegTool.Dword(HKCU, @"System\GameConfigStore", "GameDVR_Enabled", 0);
-            RegTool.Dword(HKCU, @"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 2);
-            RegTool.Dword(HKCU, @"System\GameConfigStore", "GameDVR_HonorUserFSEBehaviorMode", 1);
             RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0);
             RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "HistoricalCaptureEnabled", 0);
             RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled", 0);
@@ -2267,30 +3571,6 @@ namespace ApexWin
             foreach (string k in cd) RegTool.Dword(HKCU, cdm, k, 0);
         }
 
-        static readonly string[] NonEssentialServices = {
-            "MapsBroker", "lfsvc", "Fax", "RetailDemo", "WMPNetworkSvc", "XblAuthManager", "XblGameSave",
-            "XboxNetApiSvc", "XboxGipSvc", "PhoneSvc", "TrkWks", "WerSvc", "WpcMonSvc", "icssvc", "stisvc",
-            "diagnosticshub.standardcollector.service"
-        };
-
-        static bool CheckServices()
-        {
-            int found = 0;
-            foreach (string name in NonEssentialServices)
-            {
-                string s = Svc.GetStart(name);
-                if (s == null) continue;
-                found++;
-                if (s != "demand" && s != "disabled") return false;
-            }
-            return found > 0;
-        }
-
-        static void Services(Action<string> log)
-        {
-            foreach (string s in NonEssentialServices) Svc.Apply(s, "demand", log);
-        }
-
         static void Visual(Action<string> log)
         {
             string ex = @"Software\Microsoft\Windows\CurrentVersion\Explorer";
@@ -2308,20 +3588,6 @@ namespace ApexWin
             RegTool.Dword(HKCU, @"Software\Microsoft\Windows\DWM", "AlwaysHibernateThumbnails", 0);
             RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0);
             log("   Cierra sesión (o reinicia) para ver todos los cambios visuales.");
-        }
-
-        static void GameMode(Action<string> log)
-        {
-            RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1);
-            RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1);
-            string mm = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
-            RegTool.Dword(HKLM, mm, "NetworkThrottlingIndex", -1);
-            RegTool.Dword(HKLM, mm, "SystemResponsiveness", 10);
-            string games = mm + @"\Tasks\Games";
-            RegTool.Dword(HKLM, games, "GPU Priority", 8);
-            RegTool.Dword(HKLM, games, "Priority", 6);
-            RegTool.Str(HKLM, games, "Scheduling Category", "High");
-            log("   Game Mode + MMCSS (Games: GPU=8, Priority=6, High) aplicados");
         }
 
         static void DeliveryOpt(Action<string> log)
@@ -2352,18 +3618,6 @@ namespace ApexWin
             log("   Power Throttling desactivado");
         }
 
-        static void Win32Priority(Action<string> log)
-        {
-            RegTool.Dword(HKLM, @"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26);
-            log("   Win32PrioritySeparation = 0x26 aplicado");
-        }
-
-        static void Hags(Action<string> log)
-        {
-            RegTool.Dword(HKLM, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2);
-            log("   HAGS (HwSchMode = 2) configurado. Reinicia el equipo para probarlo.");
-        }
-
         static void BrowserBackground(Action<string> log)
         {
             RegTool.Dword(HKLM, @"SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled", 0);
@@ -2373,34 +3627,74 @@ namespace ApexWin
             log("   Políticas de cierre real en segundo plano aplicadas a Chrome / Edge / Brave.");
         }
 
-        static void SteamGpuAccel(Action<string> log)
+        static void NoWuDrivers(Action<string> log)
         {
-            RegTool.Dword(HKCU, @"Software\Valve\Steam", "H264HWAccel", 0);
-            RegTool.Dword(HKCU, @"Software\Valve\Steam", "GPUAccelWebViewsV3", 0);
-            RegTool.Dword(HKCU, @"Software\Valve\Steam", "SmoothScrollWebViews", 0);
-            log("   Aceleración GPU web de Steam desactivada (reinicia Steam para aplicar).");
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1);
+            log("   Windows Update ya no instalará drivers (ExcludeWUDriversInQualityUpdate = 1).");
         }
 
-        static void DisableMpo(Action<string> log)
+        // ---- Tweak 13: suspensión selectiva USB (powercfg, plan activo) ----
+        // SubPcie/SetAspm se conservan solo para mostrar y revertir líneas "W" de la versión anterior.
+        public const string SubUsb = "2a737441-1930-4402-8d77-b2bebba308a3", SetUsbSuspend = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
+        public const string SubPcie = "501a4d13-42af-4429-9fd1-a8218c268e20", SetAspm = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+
+        public static string PowerSettingName(string setting)
         {
-            RegTool.Dword(HKLM, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5);
-            log("   MPO (Multi-Plane Overlay) desactivado (OverlayTestMode = 5). Reinicia para aplicar.");
+            if (setting.Equals(SetUsbSuspend, StringComparison.OrdinalIgnoreCase)) return "Suspensión selectiva USB";
+            if (setting.Equals(SetAspm, StringComparison.OrdinalIgnoreCase)) return "ASPM de PCIe (ahorro de energía del enlace)";
+            return setting;
         }
 
-        static void Ultimate(Action<string> log)
+        public static string ActiveScheme()
         {
             int ec;
-            string cur = U.Run("powercfg.exe", "/getactivescheme", 10000, out ec);
-            Match m = Regex.Match(cur, GuidRx);
-            if (m.Success) Journal.Append("P\t" + m.Value);
-            string o = U.Run("powercfg.exe", "-duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61", 10000, out ec);
-            Match n = Regex.Match(o, GuidRx);
-            if (!n.Success) throw new Exception("Este equipo no permite crear el plan Ultimate Performance.");
-            Journal.Append("U\t" + n.Value);
-            if (U.RunOk("powercfg.exe", "/setactive " + n.Value, 10000))
-                log("   Plan Ultimate Performance activado");
-            else
-                log("   ERROR: No se pudo activar Ultimate Performance (¿permisos de Administrador?)");
+            Match m = Regex.Match(U.Run("powercfg.exe", "/getactivescheme", 8000, out ec), GuidRx);
+            return m.Success ? m.Value.ToLowerInvariant() : null;
+        }
+
+        // Lee los índices AC/DC de un ajuste. Los dos últimos "0x..." de la salida son AC y DC
+        // (así no depende del idioma de Windows). Devuelve false si el plan o el ajuste no existen.
+        public static bool QueryPower(string scheme, string sub, string setting, out int ac, out int dc)
+        {
+            ac = -1; dc = -1;
+            int ec;
+            string o = U.Run("powercfg.exe", "/query " + scheme + " " + sub + " " + setting, 8000, out ec);
+            if (ec != 0) return false;
+            MatchCollection m = Regex.Matches(o, "0x([0-9a-fA-F]{8})");
+            if (m.Count < 2) return false;
+            ac = Convert.ToInt32(m[m.Count - 2].Groups[1].Value, 16);
+            dc = Convert.ToInt32(m[m.Count - 1].Groups[1].Value, 16);
+            return true;
+        }
+
+        static bool CheckUsbSuspend()
+        {
+            string scheme = ActiveScheme();
+            if (scheme == null) return false;
+            int ac, dc;
+            return QueryPower(scheme, SubUsb, SetUsbSuspend, out ac, out dc) && ac == 0;
+        }
+
+        static void UsbSuspend(Action<string> log)
+        {
+            string scheme = ActiveScheme();
+            if (scheme == null) throw new Exception("No se pudo leer el plan de energía activo.");
+            string name = PowerSettingName(SetUsbSuspend);
+            int ac, dc;
+            if (!QueryPower(scheme, SubUsb, SetUsbSuspend, out ac, out dc))
+            {
+                log("   " + name + ": no disponible en este equipo, no se cambia nada.");
+                return;
+            }
+            if (ac == 0 && dc == 0) { log("   " + name + ": ya estaba desactivada."); return; }
+            // Se guarda el valor anterior ANTES de cambiarlo (tipo de línea "W")
+            Journal.Append("W\t" + scheme + "\t" + SubUsb + "\t" + SetUsbSuspend + "\t" + ac + "\t" + dc);
+            bool okAc = U.RunOk("powercfg.exe", "/setacvalueindex " + scheme + " " + SubUsb + " " + SetUsbSuspend + " 0", 10000);
+            bool okDc = U.RunOk("powercfg.exe", "/setdcvalueindex " + scheme + " " + SubUsb + " " + SetUsbSuspend + " 0", 10000);
+            if (okAc && okDc) log("   " + name + ": desactivada (antes AC=" + ac + ", DC=" + dc + ").");
+            else log("   ERROR: no se pudo cambiar " + name + " (¿permisos de Administrador?)");
+            if (!U.RunOk("powercfg.exe", "/setactive " + scheme, 10000))
+                log("   ERROR: no se pudo reactivar el plan para aplicar el cambio.");
         }
 
         static void Hibernate(Action<string> log)
@@ -2482,121 +3776,150 @@ namespace ApexWin
             return false;
         }
 
+        // Resultado de revertir una línea del diario
+        public const int RvOk = 1, RvFail = 0, RvIgnored = -1, RvMarker = -2, RvDeferred = 2;
+
+        // Revierte UNA línea del diario y verifica que haya quedado revertida.
+        // Los planes "U" no se borran aquí: se agregan a "schemes" para borrarlos al final (después de reactivar el plan anterior).
+        public static int RevertLine(string line, Action<string> log, List<string> schemes)
+        {
+            if (line == null || line.Trim().Length == 0) return RvMarker;
+            string[] p = line.Split('\t');
+            switch (p[0])
+            {
+                case "#":
+                    return RvMarker;
+
+                case "V":
+                {
+                    if (p.Length < 6) { log("   línea de registro incompleta, ignorada"); return RvIgnored; }
+                    bool existed = p[5] == "1";
+                    string enc = p.Length > 6 ? p[6] : "";
+                    RegTool.Restore(p[1], p[2], p[3], p[4], existed, enc);
+                    string k2, e2; bool keyEx;
+                    bool valEx = RegTool.ReadEncoded(p[1], p[2], p[3], out k2, out e2, out keyEx);
+                    bool ok = existed ? (valEx && e2 == enc && k2 == p[4]) : !valEx;
+                    if (!ok) { log("   no se pudo restaurar " + p[1] + "\\" + p[2] + " → " + p[3]); return RvFail; }
+                    if (!existed && p.Length > 9 && p[9] == "0")
+                    {
+                        try { if (RegTool.DeleteKeyIfEmpty(p[1], p[2])) log("   clave vacía eliminada: " + p[1] + "\\" + p[2]); }
+                        catch (Exception ex) { log("   no se pudo borrar la clave vacía " + p[1] + "\\" + p[2] + ": " + ex.Message); }
+                    }
+                    return RvOk;
+                }
+
+                case "S":
+                {
+                    if (p.Length < 3) { log("   línea de servicio incompleta, ignorada"); return RvIgnored; }
+                    Svc.SetStart(p[1], p[2]);
+                    string now = Svc.GetStart(p[1]);
+                    if (now == null) { log("   el servicio " + p[1] + " ya no existe"); return RvFail; }
+                    if (now != p[2]) { log("   no se pudo restaurar el servicio " + p[1] + " (quedó en " + now + ")"); return RvFail; }
+                    return RvOk;
+                }
+
+                case "T":
+                    if (p.Length < 3) { log("   línea de tarea incompleta, ignorada"); return RvIgnored; }
+                    if (p[2] != "1") return RvOk;
+                    if (U.RunOk("schtasks.exe", "/Change /TN \"" + p[1] + "\" /Enable", 15000)) return RvOk;
+                    log("   no se pudo reactivar la tarea " + p[1]);
+                    return RvFail;
+
+                case "P":
+                    if (p.Length < 2) { log("   línea de plan incompleta, ignorada"); return RvIgnored; }
+                    if (U.RunOk("powercfg.exe", "/setactive " + p[1], 10000)) return RvOk;
+                    log("   no se pudo reactivar el plan de energía " + p[1]);
+                    return RvFail;
+
+                case "U":
+                    if (p.Length < 2) { log("   línea de plan incompleta, ignorada"); return RvIgnored; }
+                    schemes.Add(p[1]);
+                    return RvDeferred;
+
+                case "H":
+                    if (p.Length < 2) { log("   línea de hibernación incompleta, ignorada"); return RvIgnored; }
+                    if (p[1] != "1") return RvOk;
+                    if (U.RunOk("powercfg.exe", "/hibernate on", 15000)) return RvOk;
+                    log("   no se pudo reactivar la hibernación");
+                    return RvFail;
+
+                case "W":
+                {
+                    // W \t esquema \t subgrupo \t ajuste \t AC anterior \t DC anterior
+                    if (p.Length < 6) { log("   línea de energía incompleta, ignorada"); return RvIgnored; }
+                    int ac, dc;
+                    if (!QueryPower(p[1], p[2], p[3], out ac, out dc))
+                    {
+                        log("   el plan " + p[1] + " ya no existe: nada que restaurar en " + PowerSettingName(p[3]));
+                        return RvOk;
+                    }
+                    U.RunOk("powercfg.exe", "/setacvalueindex " + p[1] + " " + p[2] + " " + p[3] + " " + p[4], 10000);
+                    U.RunOk("powercfg.exe", "/setdcvalueindex " + p[1] + " " + p[2] + " " + p[3] + " " + p[5], 10000);
+                    string active = ActiveScheme();
+                    if (active != null && active.Equals(p[1], StringComparison.OrdinalIgnoreCase))
+                        U.RunOk("powercfg.exe", "/setactive " + p[1], 10000);
+                    if (QueryPower(p[1], p[2], p[3], out ac, out dc) && ac.ToString() == p[4] && dc.ToString() == p[5]) return RvOk;
+                    log("   no se pudo restaurar " + PowerSettingName(p[3]) + " en el plan " + p[1]);
+                    return RvFail;
+                }
+
+                default:
+                    log("   línea ignorada (tipo desconocido «" + p[0] + "»)");
+                    return RvIgnored;
+            }
+        }
+
+        // Borra los planes creados por ApexWin. Devuelve los GUID que no se pudieron borrar.
+        public static List<string> DeleteSchemes(List<string> schemes, Action<string> log)
+        {
+            List<string> failed = new List<string>();
+            foreach (string g in schemes)
+            {
+                if (!U.RunOk("powercfg.exe", "/delete " + g, 10000))
+                {
+                    log("   no se pudo borrar el plan de energía " + g + " (¿sigue activo?)");
+                    failed.Add(g);
+                }
+            }
+            return failed;
+        }
+
         public static void RevertAll(Action<string> log)
         {
             string jp = Journal.PathFile;
-            if (!File.Exists(jp)) { log("No hay cambios registrados para revertir."); return; }
-            string[] lines = File.ReadAllLines(jp, Encoding.UTF8);
+            string[] lines = Journal.ReadAll();
+            if (lines.Length == 0) { log("No hay cambios registrados para revertir."); return; }
             List<string> schemes = new List<string>();
-            int ok = 0, fail = 0;
+            List<string> failedLines = new List<string>();
+            int ok = 0, fail = 0, ignored = 0;
             for (int i = lines.Length - 1; i >= 0; i--)
             {
-                if (lines[i].Trim().Length == 0) continue;
-                string[] p = lines[i].Split('\t');
+                int r;
+                try { r = RevertLine(lines[i], log, schemes); }
+                catch (Exception ex) { r = RvFail; log("   error revirtiendo: " + ex.Message); }
+                if (r == RvOk) ok++;
+                else if (r == RvFail) { fail++; failedLines.Insert(0, lines[i]); }
+                else if (r == RvIgnored) ignored++;
+            }
+            List<string> notDeleted = DeleteSchemes(schemes, log);
+            ok += schemes.Count - notDeleted.Count;
+            fail += notDeleted.Count;
+            foreach (string g in notDeleted) failedLines.Add("U\t" + g);
+
+            try { File.Move(jp, Path.Combine(Journal.Dir, "revert_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".done")); }
+            catch (Exception ex) { log("   no se pudo archivar el diario: " + ex.Message); }
+            if (failedLines.Count > 0)
+            {
                 try
                 {
-                    switch (p[0])
-                    {
-                        case "V":
-                            RegTool.Restore(p[1], p[2], p[3], p[4], p[5] == "1", p.Length > 6 ? p[6] : "");
-                            break;
-                        case "S":
-                            Svc.SetStart(p[1], p[2]);
-                            break;
-                        case "T":
-                            if (p[2] == "1") U.RunOk("schtasks.exe", "/Change /TN \"" + p[1] + "\" /Enable", 15000);
-                            break;
-                        case "P":
-                            U.RunOk("powercfg.exe", "/setactive " + p[1], 10000);
-                            break;
-                        case "U":
-                            schemes.Add(p[1]);
-                            break;
-                        case "H":
-                            if (p[1] == "1") U.RunOk("powercfg.exe", "/hibernate on", 15000);
-                            break;
-                    }
-                    ok++;
+                    Journal.Rewrite(failedLines);
+                    log("Quedaron " + failedLines.Count + " cambio(s) sin revertir en el diario: puedes reintentarlos desde «Panel de cambios».");
                 }
-                catch (Exception ex) { fail++; log("   error revirtiendo: " + ex.Message); }
+                catch (Exception ex) { log("   no se pudo guardar las líneas pendientes: " + ex.Message); }
             }
-            foreach (string g in schemes) U.RunOk("powercfg.exe", "/delete " + g, 10000);
-            try { File.Move(jp, Path.Combine(Journal.Dir, "revert_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".done")); } catch { }
-            log("Reversión completada: " + ok + " cambio(s) restaurados, " + fail + " con error. Reinicia el equipo para terminar.");
-        }
-    }
-
-    // ========================================================================
-    //  MODO 4: Mini-Test de Rendimiento (Persistente entre reinicios)
-    // ========================================================================
-    class BenchResult
-    {
-        public string Label = "";
-        public string Timestamp = "";
-        public int DurationSec;
-        public double AvgFps;
-        public double P1Fps;
-        public double AvgFrameMs;
-        public int CpuScore;
-        public int ProcCount;
-        public long FreeRamBytes;
-
-        static string BeforeFile { get { return Path.Combine(Journal.Dir, "bench_before.ini"); } }
-
-        public void SaveAsBefore()
-        {
-            try
-            {
-                Directory.CreateDirectory(Journal.Dir);
-                string[] lines = {
-                    Timestamp,
-                    DurationSec.ToString(CultureInfo.InvariantCulture),
-                    AvgFps.ToString(CultureInfo.InvariantCulture),
-                    P1Fps.ToString(CultureInfo.InvariantCulture),
-                    AvgFrameMs.ToString(CultureInfo.InvariantCulture),
-                    CpuScore.ToString(CultureInfo.InvariantCulture),
-                    ProcCount.ToString(CultureInfo.InvariantCulture),
-                    FreeRamBytes.ToString(CultureInfo.InvariantCulture)
-                };
-                File.WriteAllLines(BeforeFile, lines, Encoding.UTF8);
-            }
-            catch { }
-        }
-
-        public static BenchResult LoadBefore()
-        {
-            try
-            {
-                if (!File.Exists(BeforeFile)) return null;
-                string[] lines = File.ReadAllLines(BeforeFile, Encoding.UTF8);
-                if (lines.Length < 8) return null;
-                BenchResult r = new BenchResult();
-                r.Label = "ANTES";
-                r.Timestamp   = lines[0];
-                r.DurationSec = int.Parse(lines[1], CultureInfo.InvariantCulture);
-                r.AvgFps      = double.Parse(lines[2], CultureInfo.InvariantCulture);
-                r.P1Fps       = double.Parse(lines[3], CultureInfo.InvariantCulture);
-                r.AvgFrameMs  = double.Parse(lines[4], CultureInfo.InvariantCulture);
-                r.CpuScore    = int.Parse(lines[5], CultureInfo.InvariantCulture);
-                r.ProcCount   = int.Parse(lines[6], CultureInfo.InvariantCulture);
-                r.FreeRamBytes= long.Parse(lines[7], CultureInfo.InvariantCulture);
-                return r;
-            }
-            catch { return null; }
-        }
-
-        public static void ClearSaved()
-        {
-            try { if (File.Exists(BeforeFile)) File.Delete(BeforeFile); } catch { }
-        }
-    }
-
-    class RenderCanvas : Panel
-    {
-        public RenderCanvas()
-        {
-            DoubleBuffered = true;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Journal.RotateDone(10, log);
+            log("Reversión completada: " + ok + " cambio(s) restaurados, " + fail + " con error" +
+                (ignored > 0 ? ", " + ignored + " línea(s) ignorada(s)" : "") + ". Reinicia el equipo para terminar.");
         }
     }
 
@@ -2667,6 +3990,34 @@ namespace ApexWin
             f.Dock = DockStyle.Fill; f.WrapContents = false; f.FlowDirection = FlowDirection.LeftToRight;
             f.BackColor = Bg; f.Padding = new Padding(0, 6, 0, 0);
             return f;
+        }
+
+        public static Panel AuditCard(AuditItem it, int width)
+        {
+            Panel card = new Panel();
+            card.Width = width;
+            card.BackColor = Card;
+            card.Margin = new Padding(0, 0, 0, 10);
+            card.Padding = new Padding(12, 8, 12, 8);
+
+            Color tc = it.IsWarning ? Warn : (it.IsInfo ? Color.FromArgb(120, 180, 255) : Color.FromArgb(90, 220, 145));
+            Label lTitle = Lbl(it.Title + "   —   " + it.Status, 10f, tc, true);
+            lTitle.UseMnemonic = false;
+            lTitle.AutoEllipsis = true;
+            lTitle.Dock = DockStyle.Top;
+            lTitle.Height = 24;
+
+            Label lDet = Lbl(it.Detail ?? "", 9f, Txt, false);
+            lDet.UseMnemonic = false;
+            lDet.Dock = DockStyle.Fill;
+
+            int textH = TextRenderer.MeasureText(lDet.Text, lDet.Font, new Size(Math.Max(100, width - 30), int.MaxValue),
+                                                 TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+            card.Height = Math.Max(92, 24 + textH + 16 + 8);
+
+            card.Controls.Add(lDet);
+            card.Controls.Add(lTitle);
+            return card;
         }
 
         public static void Append(RichTextBox box, string s)
@@ -3000,36 +4351,457 @@ namespace ApexWin
         }
     }
 
+    // ========================================================================
+    //  Panel de cambios: vista del diario de reversión
+    // ========================================================================
+    class ChangeEntry
+    {
+        public int Index;          // línea dentro del diario
+        public string Line;
+        public int GroupId;        // índice de la línea marcador, o -1 si es un diario anterior a v1.7
+        public string Group = "", Type = "", Target = "", Old = "", Current = "", State = "";
+        public bool CanRevert = true;
+    }
+
+    static class ChangeLog
+    {
+        public const string StApplied = "Aplicado", StReverted = "Revertido por Windows", StMissing = "No existe",
+                            StOther = "Otro valor", StProbable = "Aplicado (probable)", StUnknown = "Desconocido";
+
+        static string Hiber(string v) { return v == "1" ? "activada" : "desactivada"; }
+
+        public static List<ChangeEntry> Load(string[] lines, Action<string> logErr)
+        {
+            List<ChangeEntry> list = new List<ChangeEntry>();
+            string group = "(cambios de una versión anterior a 1.7)";
+            int groupId = -1;
+            string activeScheme = null, schemeList = null;
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (line.Trim().Length == 0) continue;
+                string[] p = line.Split('\t');
+                if (p[0] == "#")
+                {
+                    groupId = i;
+                    group = "Tweak " + (p.Length > 1 ? p[1] : "?") + (p.Length > 3 ? " · " + p[3] : "") + (p.Length > 2 ? "  (" + p[2] + ")" : "");
+                    continue;
+                }
+                ChangeEntry e = new ChangeEntry();
+                e.Index = i; e.Line = line; e.GroupId = groupId; e.Group = group;
+                try
+                {
+                    switch (p[0])
+                    {
+                        case "V":
+                        {
+                            e.Type = "Registro";
+                            e.Target = p[1] + "\\" + p[2] + "  →  " + p[3];
+                            bool existed = p[5] == "1";
+                            string oldEnc = p.Length > 6 ? p[6] : "";
+                            e.Old = existed ? RegTool.Pretty(p[4], oldEnc) : "(no existía)";
+                            string k, enc; bool keyEx;
+                            bool valEx = RegTool.ReadEncoded(p[1], p[2], p[3], out k, out enc, out keyEx);
+                            e.Current = valEx ? RegTool.Pretty(k, enc) : (keyEx ? "(sin valor)" : "(sin clave)");
+                            bool hasNew = p.Length > 8;
+                            if (!valEx) e.State = existed ? StMissing : StReverted;
+                            else if (hasNew && enc == p[8] && k == p[7]) e.State = StApplied;
+                            else if (existed && enc == oldEnc && k == p[4]) e.State = StReverted;
+                            else e.State = hasNew ? StOther : StProbable;
+                            break;
+                        }
+                        case "S":
+                        {
+                            e.Type = "Servicio";
+                            e.Target = p[1];
+                            e.Old = p[2];
+                            string now = Svc.GetStart(p[1]);
+                            e.Current = now ?? "(no existe)";
+                            e.State = now == null ? StMissing : now == p[2] ? StReverted : StApplied;
+                            break;
+                        }
+                        case "T":
+                        {
+                            e.Type = "Tarea programada";
+                            e.Target = p[1];
+                            e.Old = p.Length > 2 && p[2] == "1" ? "habilitada" : "deshabilitada";
+                            int ec;
+                            string xml = U.Run("schtasks.exe", "/Query /TN \"" + p[1] + "\" /XML", 15000, out ec);
+                            if (ec != 0) { e.Current = "(no existe)"; e.State = StMissing; }
+                            else
+                            {
+                                bool disabled = xml.IndexOf("<Enabled>false</Enabled>", StringComparison.OrdinalIgnoreCase) >= 0;
+                                e.Current = disabled ? "deshabilitada" : "habilitada";
+                                e.State = disabled ? StApplied : StReverted;
+                            }
+                            break;
+                        }
+                        case "P":
+                        case "U":
+                        {
+                            if (activeScheme == null)
+                            {
+                                int ec;
+                                Match m = Regex.Match(U.Run("powercfg.exe", "/getactivescheme", 8000, out ec), "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+                                activeScheme = m.Success ? m.Value.ToLowerInvariant() : "";
+                                schemeList = U.Run("powercfg.exe", "/list", 8000, out ec).ToLowerInvariant();
+                            }
+                            string g = p.Length > 1 ? p[1].Trim().ToLowerInvariant() : "";
+                            if (p[0] == "P")
+                            {
+                                e.Type = "Plan de energía";
+                                e.Target = "Plan activo antes del cambio";
+                                e.Old = g;
+                                e.Current = activeScheme;
+                                e.State = activeScheme == g ? StReverted : StApplied;
+                            }
+                            else
+                            {
+                                e.Type = "Plan creado";
+                                e.Target = "Plan Ultimate Performance creado por ApexWin";
+                                e.Old = "(no existía)";
+                                bool exists = schemeList.Contains(g);
+                                e.Current = exists ? g + (activeScheme == g ? " (activo)" : "") : "(borrado)";
+                                e.State = exists ? StApplied : StMissing;
+                            }
+                            break;
+                        }
+                        case "H":
+                        {
+                            e.Type = "Hibernación";
+                            e.Target = "Hibernación e Inicio rápido";
+                            e.Old = Hiber(p.Length > 1 ? p[1] : "1");
+                            int cur = RegTool.ReadDword("HKLM", @"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", 1);
+                            e.Current = cur != 0 ? "activada" : "desactivada";
+                            e.State = cur == 0 ? StApplied : (p.Length > 1 && p[1] == "1" ? StReverted : StOther);
+                            break;
+                        }
+                        case "W":
+                        {
+                            e.Type = "Energía (powercfg)";
+                            e.Target = BaseOpt.PowerSettingName(p.Length > 3 ? p[3] : "?") + "  ·  plan " + (p.Length > 1 ? p[1] : "?");
+                            e.Old = p.Length > 5 ? "AC " + p[4] + " / DC " + p[5] : "?";
+                            int ac, dc;
+                            if (p.Length < 6 || !BaseOpt.QueryPower(p[1], p[2], p[3], out ac, out dc))
+                            {
+                                e.Current = "(plan o ajuste inexistente)";
+                                e.State = StMissing;
+                            }
+                            else
+                            {
+                                e.Current = "AC " + ac + " / DC " + dc;
+                                if (ac == 0 && dc == 0) e.State = StApplied;
+                                else if (ac.ToString() == p[4] && dc.ToString() == p[5]) e.State = StReverted;
+                                else e.State = StOther;
+                            }
+                            break;
+                        }
+                        default:
+                            e.Type = "Desconocido (" + p[0] + ")";
+                            e.Target = line.Replace("\t", "  ");
+                            e.State = StUnknown;
+                            e.CanRevert = false;
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logErr("Panel de cambios, línea " + (i + 1) + ": " + ex.Message);
+                    e.State = StUnknown;
+                    e.Current = "(error: " + ex.Message + ")";
+                }
+                list.Add(e);
+            }
+            return list;
+        }
+
+        static string Csv(string s) { return "\"" + (s ?? "").Replace("\"", "\"\"") + "\""; }
+
+        public static void ExportCsv(string path, List<ChangeEntry> entries)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("Tweak;Tipo;Clave / elemento;Valor anterior;Valor actual;Estado");
+            foreach (ChangeEntry e in entries)
+                sb.AppendLine(string.Join(";", new string[] { Csv(e.Group), Csv(e.Type), Csv(e.Target), Csv(e.Old), Csv(e.Current), Csv(e.State) }));
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
+        }
+    }
+
+    class ChangesDialog : Form
+    {
+        ListView lv;
+        Label info;
+        Button btnLine, btnGroup, btnCsv, btnRef, btnClose;
+        Action<string> log;
+        string[] snapshot = new string[0];
+        List<ChangeEntry> entries = new List<ChangeEntry>();
+        bool loading;
+
+        public ChangesDialog(Action<string> logCb)
+        {
+            log = logCb;
+            Text = "ApexWin · Panel de cambios";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(1080, 540);
+            MinimumSize = new Size(860, 420);
+            BackColor = Ui.Bg; ForeColor = Ui.Txt;
+            Font = new Font("Segoe UI", 9.5f);
+
+            TableLayoutPanel root = Ui.Grid(
+                new RowStyle(SizeType.Absolute, 36),
+                new RowStyle(SizeType.Percent, 100),
+                new RowStyle(SizeType.Absolute, 50)
+            );
+
+            info = Ui.Lbl("Cargando el diario de cambios...", 9.2f, Ui.Muted, false);
+            info.Dock = DockStyle.Fill; info.TextAlign = ContentAlignment.MiddleLeft;
+            root.Controls.Add(info, 0, 0);
+
+            lv = new ListView();
+            lv.Dock = DockStyle.Fill; lv.View = View.Details; lv.FullRowSelect = true; lv.HideSelection = false;
+            lv.MultiSelect = false; lv.BackColor = Ui.Panel; lv.ForeColor = Ui.Txt; lv.BorderStyle = BorderStyle.None;
+            lv.Font = new Font("Segoe UI", 9f); lv.OwnerDraw = true;
+            lv.Columns.Add("Tweak", 200);
+            lv.Columns.Add("Tipo", 105);
+            lv.Columns.Add("Clave / elemento", 330);
+            lv.Columns.Add("Valor anterior", 135);
+            lv.Columns.Add("Valor actual", 135);
+            lv.Columns.Add("Estado", 140);
+            lv.DrawColumnHeader += delegate(object s, DrawListViewColumnHeaderEventArgs e)
+            {
+                using (SolidBrush bg = new SolidBrush(Ui.Card)) e.Graphics.FillRectangle(bg, e.Bounds);
+                using (Pen border = new Pen(Ui.Bg)) e.Graphics.DrawLine(border, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
+                TextRenderer.DrawText(e.Graphics, e.Header.Text, new Font("Segoe UI", 9f, FontStyle.Bold),
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                    Ui.Txt, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            };
+            lv.DrawItem += delegate { };
+            lv.DrawSubItem += delegate(object s, DrawListViewSubItemEventArgs e)
+            {
+                bool sel = e.Item.Selected;
+                using (SolidBrush bg = new SolidBrush(sel ? Ui.Accent : Ui.Panel)) e.Graphics.FillRectangle(bg, e.Bounds);
+                ChangeEntry ce = e.Item.Tag as ChangeEntry;
+                Color fg = Ui.Txt;
+                if (sel) fg = Color.White;
+                else if (e.ColumnIndex == 5 && ce != null)
+                {
+                    if (ce.State == ChangeLog.StApplied || ce.State == ChangeLog.StProbable) fg = Color.FromArgb(90, 210, 140);
+                    else if (ce.State == ChangeLog.StReverted || ce.State == ChangeLog.StOther) fg = Ui.Warn;
+                    else fg = Ui.Muted;
+                }
+                else if (e.ColumnIndex == 0 || e.ColumnIndex >= 3) fg = Ui.Muted;
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lv.Font,
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                    fg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            };
+            lv.SelectedIndexChanged += delegate { RefreshButtons(); };
+            root.Controls.Add(lv, 0, 1);
+
+            FlowLayoutPanel row = Ui.Row();
+            btnLine = Ui.Btn("Revertir línea", Ui.Orange, 140);
+            btnGroup = Ui.Btn("Revertir tweak completo", Ui.Orange, 200);
+            btnCsv = Ui.Btn("Exportar CSV", Ui.Card, 130);
+            btnRef = Ui.Btn("Actualizar", Ui.Card, 115);
+            btnClose = Ui.Btn("Cerrar", Ui.Card, 100);
+            row.Controls.Add(btnLine); row.Controls.Add(btnGroup); row.Controls.Add(btnCsv); row.Controls.Add(btnRef); row.Controls.Add(btnClose);
+            root.Controls.Add(row, 0, 2);
+            Controls.Add(root);
+
+            btnLine.Click += delegate { RevertSelected(false); };
+            btnGroup.Click += delegate { RevertSelected(true); };
+            btnCsv.Click += delegate { Export(); };
+            btnRef.Click += delegate { Reload(); };
+            btnClose.Click += delegate { Close(); };
+            Shown += delegate { Reload(); };
+            RefreshButtons();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int v = 1;
+                Native.DwmSetWindowAttribute(Handle, 20, ref v, 4);
+                Native.DwmSetWindowAttribute(Handle, 19, ref v, 4);
+            }
+            catch (Exception ex) { Debug.WriteLine("ChangesDialog DWM: " + ex.Message); }
+        }
+
+        ChangeEntry Selected()
+        {
+            if (lv.SelectedItems.Count == 0) return null;
+            return lv.SelectedItems[0].Tag as ChangeEntry;
+        }
+
+        void RefreshButtons()
+        {
+            ChangeEntry sel = Selected();
+            btnLine.Enabled = !loading && sel != null && sel.CanRevert;
+            btnGroup.Enabled = !loading && sel != null;
+            btnCsv.Enabled = !loading && entries.Count > 0;
+            btnRef.Enabled = !loading;
+        }
+
+        // El estado se calcula en segundo plano (consulta servicios, tareas y powercfg).
+        void Reload()
+        {
+            if (loading) return;
+            loading = true;
+            lv.Items.Clear();
+            info.Text = "Leyendo el diario y comprobando el estado actual de cada cambio...";
+            RefreshButtons();
+            Thread t = new Thread(delegate()
+            {
+                string[] lines;
+                List<ChangeEntry> list;
+                string err = null;
+                try
+                {
+                    lines = Journal.ReadAll();
+                    list = ChangeLog.Load(lines, delegate(string s) { log("ERROR " + s); });
+                }
+                catch (Exception ex)
+                {
+                    lines = new string[0];
+                    list = new List<ChangeEntry>();
+                    err = ex.Message;
+                    log("ERROR Panel de cambios: " + ex.Message);
+                }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        snapshot = lines;
+                        entries = list;
+                        lv.BeginUpdate();
+                        foreach (ChangeEntry ce in list)
+                        {
+                            ListViewItem it = new ListViewItem(new string[] { ce.Group, ce.Type, ce.Target, ce.Old, ce.Current, ce.State });
+                            it.Tag = ce;
+                            lv.Items.Add(it);
+                        }
+                        lv.EndUpdate();
+                        int applied = 0, reverted = 0;
+                        foreach (ChangeEntry ce in list)
+                        {
+                            if (ce.State == ChangeLog.StApplied || ce.State == ChangeLog.StProbable) applied++;
+                            else if (ce.State == ChangeLog.StReverted) reverted++;
+                        }
+                        info.Text = err != null ? "No se pudo leer el diario: " + err
+                            : list.Count == 0 ? "No hay cambios registrados: el sistema está como antes de aplicar ApexWin (o ya se revirtió todo)."
+                            : list.Count + " cambio(s) registrados · " + applied + " aplicados · " + reverted + " revertidos por Windows. Selecciona una línea para revertirla sola o con todo su tweak.";
+                        loading = false;
+                        RefreshButtons();
+                    });
+                }
+                catch (Exception ex) { Debug.WriteLine("ChangesDialog.Reload: " + ex.Message); }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void RevertSelected(bool wholeGroup)
+        {
+            ChangeEntry sel = Selected();
+            if (sel == null) return;
+
+            List<ChangeEntry> todo = new List<ChangeEntry>();
+            if (wholeGroup) { foreach (ChangeEntry ce in entries) if (ce.GroupId == sel.GroupId && ce.CanRevert) todo.Add(ce); }
+            else todo.Add(sel);
+            if (todo.Count == 0) return;
+
+            // Un plan creado no se puede borrar mientras está activo: hay que reactivar antes el plan anterior.
+            if (!wholeGroup && sel.Line.StartsWith("U\t") && sel.Current.EndsWith("(activo)"))
+            {
+                MessageBox.Show(this, "Ese plan de energía está activo y Windows no permite borrarlo.\n\nRevierte primero la línea «Plan de energía» (el plan anterior) o usa «Revertir tweak completo».",
+                    "Panel de cambios", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string what = wholeGroup ? "los " + todo.Count + " cambio(s) de «" + sel.Group + "»" : "este cambio:\n" + sel.Type + " · " + sel.Target;
+            if (MessageBox.Show(this, "Se revertirá " + what + "\n\n¿Continuar?", "Panel de cambios",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                log((wholeGroup ? "Revirtiendo " + sel.Group : "Revirtiendo línea: " + sel.Type + " · " + sel.Target) + "...");
+                List<int> done = new List<int>();
+                List<string> schemes = new List<string>();
+                Dictionary<string, int> schemeLine = new Dictionary<string, int>();
+                int ok = 0, fail = 0;
+                for (int i = todo.Count - 1; i >= 0; i--)
+                {
+                    ChangeEntry ce = todo[i];
+                    int r;
+                    try { r = BaseOpt.RevertLine(ce.Line, log, schemes); }
+                    catch (Exception ex) { r = BaseOpt.RvFail; log("   error revirtiendo: " + ex.Message); }
+                    if (r == BaseOpt.RvOk) { ok++; done.Add(ce.Index); }
+                    else if (r == BaseOpt.RvFail) fail++;
+                    else if (r == BaseOpt.RvDeferred && schemes.Count > 0) schemeLine[schemes[schemes.Count - 1]] = ce.Index;
+                }
+                List<string> notDeleted = BaseOpt.DeleteSchemes(schemes, log);
+                foreach (string g in schemes)
+                {
+                    if (notDeleted.Contains(g)) fail++;
+                    else { ok++; if (schemeLine.ContainsKey(g)) done.Add(schemeLine[g]); }
+                }
+                if (done.Count > 0) Journal.RemoveLines(snapshot, done);
+                log("   " + ok + " revertido(s), " + fail + " con error.");
+            }
+            catch (Exception ex) { log("ERROR Panel de cambios: " + ex.Message); }
+            finally { Cursor = Cursors.Default; }
+            Reload();
+        }
+
+        void Export()
+        {
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Filter = "CSV (separado por punto y coma)|*.csv";
+                d.FileName = "ApexWin_cambios_" + DateTime.Now.ToString("yyyyMMdd_HHmm") + ".csv";
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    ChangeLog.ExportCsv(d.FileName, entries);
+                    log("Panel de cambios exportado a " + d.FileName);
+                }
+                catch (Exception ex)
+                {
+                    log("ERROR exportando CSV: " + ex.Message);
+                    MessageBox.Show(this, "No se pudo exportar:\n" + ex.Message, "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+    }
+
     class MainForm : Form
     {
         HardwareInfo hw = new HardwareInfo();
         List<ProcEntry> entries = Config.Load();
         List<Tweak> tweaks = BaseOpt.Build();
 
-        Control[] pages = new Control[5];
-        Button[] nav = new Button[5];
+        Control[] pages = new Control[6];
+        Button[] nav = new Button[6];
+        AuditRunner diagRunner, secRunner;
+        Button btnReSec, btnStopSec;
+        RichTextBox logDiag;
+        Button btnReDiag, btnStopDiag, btnDismCheck, btnSfcVerify, btnChkdskScan;
+        volatile bool toolCancel;
+        bool toolRunning, closeAfterTool;
         Label status, banner, lblRestore, lblReport;
-        RichTextBox log1, log2, log3, log4;
+        RichTextBox log1, log2, log3;
         Button btnUpdate;
         UpdateInfo updateInfo;
-        Button btnRestore, btnApply, btnRevert, btnAll;
+        Button btnRestore, btnApply, btnRevert, btnAll, btnChanges;
         Button btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDelProc;
-        Button btnDaily, btnMonthly, btnRun, btnTrim, btnStartup;
-        Button btnBenchBefore, btnBenchAfter, btnBenchStop, btnBenchCsv, btnBenchReset;
+        Button btnDaily, btnMonthly, btnRun, btnTrim, btnStartup, btnDism, btnStopDism;
+        volatile bool dismCancel;
+        bool dismRunning;
         Button btnReAudit;
         FlowLayoutPanel auditPanel;
-        ComboBox cmbBenchSec;
-        Label lblBeforeStats, lblAfterStats, lblDiffStats;
-        RenderCanvas benchCanvas;
-        BenchResult resBefore, resAfter;
-        readonly object benchLock = new object();
-        float[] partX, partY, partVx, partVy;
-        Color[] partCol;
-        SolidBrush[] partBrushes;
-        Pen[] partPens;
-        double liveFps;
-        int benchPhase, benchSecLeft;
-        volatile bool benchCancel, benchRunning;
 
         ListView gameList;
         CheckedListBox wl;
@@ -3108,22 +4880,23 @@ namespace ApexWin
             root.Controls.Add(head, 0, 0);
 
             TableLayoutPanel navPanel = new TableLayoutPanel();
-            navPanel.Dock = DockStyle.Fill; navPanel.ColumnCount = 5; navPanel.RowCount = 1; navPanel.BackColor = Ui.Bg;
+            navPanel.Dock = DockStyle.Fill; navPanel.ColumnCount = pages.Length; navPanel.RowCount = 1; navPanel.BackColor = Ui.Bg;
             navPanel.Padding = new Padding(14, 0, 14, 4);
-            for (int i = 0; i < 5; i++) navPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20f));
+            for (int i = 0; i < pages.Length; i++) navPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / pages.Length));
             string[] navText = {
                 "1 · Optimización Base",
                 "2 · Lanzador One-Shot",
                 "3 · Mantenimiento",
-                "4 · Mini-Test FPS",
-                "5 · Auditoría HW"
+                "4 · Auditoría HW",
+                "5 · Diagnóstico",
+                "6 · Seguridad"
             };
-            for (int i = 0; i < 5; i++)
+            for (int i = 0; i < pages.Length; i++)
             {
                 int idx = i;
                 Button b = new Button();
                 b.Text = navText[i]; b.Dock = DockStyle.Fill; b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderSize = 0;
-                b.ForeColor = Color.White; b.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); b.Cursor = Cursors.Hand;
+                b.ForeColor = Color.White; b.Font = new Font("Segoe UI", 9f, FontStyle.Bold); b.Cursor = Cursors.Hand;
                 b.Margin = new Padding(0, 0, 6, 0); b.UseVisualStyleBackColor = false;
                 b.Click += delegate { ShowPage(idx); };
                 nav[i] = b;
@@ -3133,7 +4906,7 @@ namespace ApexWin
 
             Panel content = new Panel();
             content.Dock = DockStyle.Fill; content.BackColor = Ui.Bg;
-            pages[0] = BuildPage1(); pages[1] = BuildPage2(); pages[2] = BuildPage3(); pages[3] = BuildPage4(); pages[4] = BuildPage5();
+            pages[0] = BuildPage1(); pages[1] = BuildPage2(); pages[2] = BuildPage3(); pages[3] = BuildPageAudit(); pages[4] = BuildPageDiag(); pages[5] = BuildPageSec();
             foreach (Control c in pages) content.Controls.Add(c);
             root.Controls.Add(content, 0, 2);
 
@@ -3145,14 +4918,26 @@ namespace ApexWin
             root.Controls.Add(status, 0, 3);
 
             Controls.Add(root);
-            LoadSavedBench();
             ShowPage(0);
             RefreshButtons();
 
             Shown += delegate { StartDetect(); CheckUpdatesAsync(); };
             FormClosing += delegate(object s, FormClosingEventArgs e)
             {
-                if (benchRunning) { benchCancel = true; return; }
+                if (diagRunner != null && diagRunner.Running) diagRunner.Cancel();
+                if (secRunner != null && secRunner.Running) secRunner.Cancel();
+                if (toolRunning || dismRunning)
+                {
+                    if (MessageBox.Show(this, "Hay un proceso del sistema (DISM / SFC / CHKDSK) en curso. ¿Detenerlo y cerrar ApexWin?",
+                        "ApexWin", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                    {
+                        toolCancel = true;
+                        dismCancel = true;
+                        closeAfterTool = true;
+                    }
+                    e.Cancel = true;
+                    return;
+                }
                 if (busy)
                 {
                     if (MessageBox.Show(this, "Hay una operación en curso. ¿Seguro que quieres cerrar ApexWin ahora?",
@@ -3229,14 +5014,16 @@ namespace ApexWin
         void ShowPage(int i)
         {
             current = i;
-            for (int k = 0; k < 5; k++)
+            for (int k = 0; k < pages.Length; k++)
             {
                 pages[k].Visible = (k == i);
                 nav[k].BackColor = (k == i) ? Ui.Accent : Ui.Card;
             }
+            if (i == 4 && !diagRunner.Started) diagRunner.Start();
+            if (i == 5 && !secRunner.Started) secRunner.Start();
             if (i == 0) MaybeWarn();
             if (i == 1 && !scanned) StartScan();
-            if (i == 4 && !audited) RunAuditAsync();
+            if (i == 3 && !audited) RunAuditAsync();
         }
 
         void StartDetect()
@@ -3271,17 +5058,17 @@ namespace ApexWin
             Color col;
             if (hw.Modded && hw.Notebook)
             {
-                msg = "⚠  Windows MODIFICADO (" + hw.ModName + ") en una NOTEBOOK con batería. Ya está optimizado: telemetría, servicios, plan Ultimate Performance e hibernación están BLOQUEADOS para evitar conflictos.";
+                msg = "⚠  Windows MODIFICADO (" + hw.ModName + ") en una NOTEBOOK con batería. Ya está optimizado: telemetría, Delivery Optimization, apps en segundo plano, Power Throttling, hibernación y suspensión USB están BLOQUEADOS para evitar conflictos.";
                 col = Ui.Warn;
             }
             else if (hw.Modded)
             {
-                msg = "⚠  Windows MODIFICADO detectado (" + hw.ModName + "). Este sistema ya está optimizado: los ajustes de telemetría, servicios, plan de energía e hibernación están BLOQUEADOS para no romperlo.";
+                msg = "⚠  Windows MODIFICADO detectado (" + hw.ModName + "). Este sistema ya está optimizado: los ajustes de telemetría, Delivery Optimization, apps en segundo plano, Power Throttling e hibernación están BLOQUEADOS para no romperlo.";
                 col = Ui.Warn;
             }
             else if (hw.Notebook)
             {
-                msg = "⚠  NOTEBOOK con batería detectada: el plan Ultimate Performance y la desactivación de hibernación están BLOQUEADOS (reducen la autonomía y pueden recalentar el equipo).";
+                msg = "⚠  NOTEBOOK con batería detectada: Power Throttling, la desactivación de hibernación y la de suspensión USB están BLOQUEADOS (reducen la autonomía y pueden recalentar el equipo).";
                 col = Ui.Warn;
             }
             else
@@ -3335,6 +5122,7 @@ namespace ApexWin
             btnApply.Enabled = !busy && restoreOk;
             btnRevert.Enabled = !busy && Journal.Exists();
             btnAll.Enabled = !busy;
+            if (btnChanges != null) btnChanges.Enabled = !busy;
             btnScan.Enabled = !busy;
             btnBrowseGame.Enabled = !busy;
             btnDelGame.Enabled = !busy;
@@ -3347,13 +5135,9 @@ namespace ApexWin
             btnRun.Enabled = !busy;
             if (btnTrim != null) btnTrim.Enabled = !busy;
             if (btnStartup != null) btnStartup.Enabled = !busy;
-            if (btnBenchBefore != null) btnBenchBefore.Enabled = !busy;
-            if (btnBenchAfter != null) btnBenchAfter.Enabled = !busy;
-            if (btnBenchStop != null) btnBenchStop.Enabled = benchRunning;
-            if (btnBenchCsv != null) btnBenchCsv.Enabled = !busy && (resBefore != null || resAfter != null);
-            if (btnBenchReset != null) btnBenchReset.Enabled = !busy;
-            if (cmbBenchSec != null) cmbBenchSec.Enabled = !busy;
-            foreach (Button b in new Button[] { btnRestore, btnApply, btnRevert, btnAll, btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDelProc, btnDaily, btnMonthly, btnRun, btnTrim, btnStartup, btnBenchBefore, btnBenchAfter, btnBenchStop, btnBenchCsv, btnBenchReset })
+            if (btnDism != null) btnDism.Enabled = !busy && !dismRunning && !toolRunning;
+            if (btnStopDism != null) btnStopDism.Enabled = dismRunning && !dismCancel;
+            foreach (Button b in new Button[] { btnRestore, btnApply, btnRevert, btnAll, btnChanges, btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDelProc, btnDaily, btnMonthly, btnRun, btnTrim, btnStartup, btnDism, btnStopDism })
                 if (b != null) b.Cursor = b.Enabled ? Cursors.Hand : Cursors.Default;
         }
 
@@ -3419,7 +5203,16 @@ namespace ApexWin
             btnApply = Ui.Btn("Aplicar seleccionados", Ui.Green, 190);
             btnRevert = Ui.Btn("Revertir Cambios", Ui.Orange, 160);
             btnAll = Ui.Btn("Marcar / desmarcar todo", Ui.Card, 190);
-            row.Controls.Add(btnRestore); row.Controls.Add(btnApply); row.Controls.Add(btnRevert); row.Controls.Add(btnAll);
+            btnChanges = Ui.Btn("Panel de cambios", Ui.Card, 150);
+            row.Controls.Add(btnRestore); row.Controls.Add(btnApply); row.Controls.Add(btnRevert); row.Controls.Add(btnAll); row.Controls.Add(btnChanges);
+            tip.SetToolTip(btnChanges, "Ver cada cambio hecho por ApexWin, su estado actual, revertir uno o un tweak entero y exportar a CSV.");
+            btnChanges.Click += delegate
+            {
+                using (ChangesDialog dlg = new ChangesDialog(delegate(string s) { Ui.Append(log1, s); }))
+                    dlg.ShowDialog(this);
+                RefreshTweakStates();
+                RefreshButtons();
+            };
             g.Controls.Add(row, 0, 2);
 
             log1 = Ui.LogBox();
@@ -3466,9 +5259,12 @@ namespace ApexWin
 
             RunAsync(log1, delegate(Action<string> log)
             {
+                Journal.CompactIfLarge(log);
                 foreach (Tweak t in sel)
                 {
                     log("Aplicando " + t.Num + ": " + t.Title);
+                    try { Journal.Mark(t.Num, t.Title); }
+                    catch (Exception ex) { log("   (no se pudo escribir el marcador del diario: " + ex.Message + ")"); }
                     try { t.Run(log); }
                     catch (Exception ex) { log("   ERROR: " + ex.Message); }
                 }
@@ -3483,7 +5279,7 @@ namespace ApexWin
         {
             TableLayoutPanel g = Ui.Grid(new RowStyle(SizeType.Absolute, 46), new RowStyle(SizeType.Percent, 100),
                                          new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 150));
-            Label d = Ui.Lbl("Elige un juego (o agrega cualquier .exe manualmente) y pulsa «Limpiar y Jugar»: cierra 100+ apps y otros juegos abiertos, limpia %TEMP%, Standby List y DNS, abre el juego y ApexWin se autocierra.", 9.5f, Ui.Muted, false);
+            Label d = Ui.Lbl("Elige un juego (o agrega cualquier .exe manualmente) y pulsa «Cerrar apps y Jugar»: cierra 100+ apps y otros juegos abiertos (libera CPU, RAM y GPU), pausa Wallpaper Engine si está abierto, abre el juego y ApexWin se autocierra.", 9.5f, Ui.Muted, false);
             d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
             g.Controls.Add(d, 0, 0);
 
@@ -3576,7 +5372,7 @@ namespace ApexWin
             btnBrowseGame = Ui.Btn("+ Agregar .exe", Ui.Card, 145);
             btnDelGame = Ui.Btn("Quitar manual", Ui.Card, 130);
             btnShortcut = Ui.Btn("Crear Acceso Directo", Ui.Accent, 195);
-            btnPlay = Ui.Btn("▶  Limpiar y Jugar", Ui.Green, 175);
+            btnPlay = Ui.Btn("▶  Cerrar apps y Jugar", Ui.Green, 200);
             row.Controls.Add(btnScan);
             row.Controls.Add(btnBrowseGame);
             row.Controls.Add(btnDelGame);
@@ -3659,7 +5455,7 @@ namespace ApexWin
                 {
                     string p = Games.CreateDesktopShortcut(gi);
                     Ui.Append(log2, "Acceso directo creado: " + p);
-                    Ui.Append(log2, "Al abrirlo se limpia la PC, cierra apps/juegos de fondo, abre «" + gi.Name + "» y ApexWin se cierra solo.");
+                    Ui.Append(log2, "Al abrirlo se cierran las apps/juegos de fondo, se pausa Wallpaper Engine, abre «" + gi.Name + "» y ApexWin se cierra solo.");
                 }
                 catch (Exception ex) { Ui.Append(log2, "ERROR creando acceso directo: " + ex.Message); }
             };
@@ -3667,8 +5463,8 @@ namespace ApexWin
             {
                 GameInfo gi = SelectedGame();
                 if (gi == null) return;
-                if (MessageBox.Show(this, "Se cerrarán navegadores, launchers secundarios, otros juegos abiertos y apps pesadas (salvo la Lista Blanca).\nGuarda tu trabajo antes de continuar.\n\n¿Limpiar y lanzar «" + gi.Name + "»?",
-                    "Limpiar y Jugar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                if (MessageBox.Show(this, "Se cerrarán navegadores, launchers secundarios, otros juegos abiertos y apps pesadas (salvo la Lista Blanca).\nSi Wallpaper Engine está abierto, se pausa.\nGuarda tu trabajo antes de continuar.\n\n¿Cerrar las apps y lanzar «" + gi.Name + "»?",
+                    "Cerrar apps y Jugar",MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 List<ProcEntry> snap = new List<ProcEntry>(entries);
                 RunAsync(log2, delegate(Action<string> log)
                 {
@@ -3732,8 +5528,8 @@ namespace ApexWin
         Control BuildPage3()
         {
             TableLayoutPanel g = Ui.Grid(new RowStyle(SizeType.Absolute, 46), new RowStyle(SizeType.Percent, 100),
-                                         new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 220));
-            Label d = Ui.Lbl("Limpieza segura: NO toca servicios, registro, BCDEDIT, mitigaciones, planes de energía, DISM ni SFC (compatible con ReviOS, AtlasOS y Windows estándar).", 9.5f, Ui.Muted, false);
+                                         new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 200));
+            Label d = Ui.Lbl("Limpieza segura de archivos que se regeneran solos. Diaria: cierra procesos que bloquean cachés y limpia temporales. Mensual: además la caché web de Steam/Discord y la de Delivery Optimization. La limpieza de componentes (DISM) es un botón aparte y opcional. NO toca servicios, registro, BCDEDIT, mitigaciones ni planes de energía.", 9.5f, Ui.Muted, false);
             d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
             g.Controls.Add(d, 0, 0);
 
@@ -3743,14 +5539,14 @@ namespace ApexWin
             string[] txt = {
                 "1.  Cerrar procesos que bloquean cachés (Steam con -shutdown, Discord, navegadores, G HUB)",
                 "2.  Limpieza profunda de temporales (Temp, dumps, WER, logs >7 días, SoftwareDistribution\\Download)",
-                "3.  Caché de Shaders (D3DSCache, AMD, NVIDIA)  —  solo Limpieza Mensual",
-                "4.  Caché web de Steam y Discord (protege userdata, cfg, autoexec, cookies y sesiones)",
-                "5.  Purga de Standby List de RAM (antes/después) + vaciar Papelera de reciclaje",
-                "6.  Caché DNS + tabla ARP + test de ping a 1.1.1.1"
+                "3.  Caché web de Steam y Discord (protege userdata, cfg, autoexec, cookies y sesiones)  —  Limpieza Mensual",
+                "4.  Caché de Delivery Optimization (actualizaciones ya instaladas; cmdlet oficial de Windows)  —  Limpieza Mensual",
+                "5.  Vaciar la Papelera de reciclaje  —  solo manual",
+                "6.  Test de conexión: ping a 1.1.1.1 (solo diagnóstico, no cambia nada)  —  solo manual"
             };
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < ph.Length; i++)
             {
-                ph[i] = Ui.Chk(txt[i], i != 2);
+                ph[i] = Ui.Chk(txt[i], i <= 1);
                 list.Controls.Add(ph[i]);
             }
             chkRelaunch = Ui.Chk("Relanzar las aplicaciones cerradas al terminar (sin privilegios de administrador)", true);
@@ -3759,7 +5555,7 @@ namespace ApexWin
 
             FlowLayoutPanel row = Ui.Row();
             btnDaily = Ui.Btn("Limpieza Diaria", Ui.Accent, 142);
-            btnMonthly = Ui.Btn("Limpieza Mensual (+Shaders)", Ui.Orange, 215);
+            btnMonthly = Ui.Btn("Limpieza Mensual", Ui.Orange, 160);
             btnRun = Ui.Btn("Ejecutar marcadas", Ui.Card, 145);
             btnTrim = Ui.Btn("Chequear TRIM SSD", Ui.Card, 148);
             btnStartup = Ui.Btn("Programas de Inicio", Ui.Card, 155);
@@ -3768,18 +5564,40 @@ namespace ApexWin
             row.Controls.Add(btnDaily); row.Controls.Add(btnMonthly); row.Controls.Add(btnRun); row.Controls.Add(btnTrim); row.Controls.Add(btnStartup); row.Controls.Add(lblReport);
             g.Controls.Add(row, 0, 2);
 
-            log3 = Ui.LogBox();
-            g.Controls.Add(log3, 0, 3);
+            FlowLayoutPanel row2 = Ui.Row();
+            btnDism = Ui.Btn("Limpieza de componentes (DISM)", Ui.Card, 250);
+            btnStopDism = Ui.Btn("Detener", Ui.Card, 100);
+            row2.Controls.Add(btnDism); row2.Controls.Add(btnStopDism);
+            g.Controls.Add(row2, 0, 3);
 
+            log3 = Ui.LogBox();
+            g.Controls.Add(log3, 0, 4);
+
+            tip.SetToolTip(btnDaily, "Cierra los procesos que bloquean cachés y limpia temporales.");
+            tip.SetToolTip(btnMonthly, "Lo de la diaria más la caché web de Steam/Discord y la caché de Delivery Optimization.");
+            tip.SetToolTip(btnRun, "Ejecuta solo las casillas marcadas.");
+            tip.SetToolTip(btnTrim, "Consulta si TRIM está activo en tus SSD (solo lectura).");
+            tip.SetToolTip(btnStartup, "Revisa y desactiva programas que arrancan con Windows (reversible).");
+            tip.SetToolTip(ph[3], "Borra copias de actualizaciones ya instaladas que Windows guarda para compartir. Usa el cmdlet oficial Delete-DeliveryOptimizationCache; si falla no se borra nada a mano.");
+            tip.SetToolTip(btnDism, "DISM /Online /Cleanup-Image /StartComponentCleanup: borra versiones viejas de componentes que Windows Update ya reemplazó. Puede tardar varios minutos. Las actualizaciones ya instaladas no se pueden desinstalar después.");
+            tip.SetToolTip(btnStopDism, "Detiene DISM. La limpieza queda incompleta, pero se puede volver a ejecutar sin problema.");
+            btnDism.Click += delegate { RunDismCleanup(); };
+            btnStopDism.Click += delegate
+            {
+                if (!dismRunning) return;
+                dismCancel = true;
+                btnStopDism.Enabled = false;
+                Ui.Append(log3, "Deteniendo DISM...");
+            };
             btnDaily.Click += delegate
             {
-                for (int i = 0; i < 6; i++) ph[i].Checked = (i != 2);
+                for (int i = 0; i < ph.Length; i++) ph[i].Checked = (i <= 1);
                 chkRelaunch.Checked = true;
                 RunMaint();
             };
             btnMonthly.Click += delegate
             {
-                for (int i = 0; i < 6; i++) ph[i].Checked = true;
+                for (int i = 0; i < ph.Length; i++) ph[i].Checked = (i <= 3);
                 chkRelaunch.Checked = true;
                 RunMaint();
             };
@@ -3819,10 +5637,10 @@ namespace ApexWin
         void RunMaint()
         {
             MaintOptions o = new MaintOptions();
-            o.Close = ph[0].Checked; o.Temp = ph[1].Checked; o.Shaders = ph[2].Checked;
-            o.Web = ph[3].Checked; o.Ram = ph[4].Checked; o.Net = ph[5].Checked;
+            o.Close = ph[0].Checked; o.Temp = ph[1].Checked; o.Web = ph[2].Checked;
+            o.DoCache = ph[3].Checked; o.Recycle = ph[4].Checked; o.Ping = ph[5].Checked;
             o.Relaunch = chkRelaunch.Checked;
-            if (!(o.Close || o.Temp || o.Shaders || o.Web || o.Ram || o.Net))
+            if (!(o.Close || o.Temp || o.Web || o.DoCache || o.Recycle || o.Ping))
             {
                 MessageBox.Show(this, "Marca al menos una fase.", "ApexWin");
                 return;
@@ -3839,451 +5657,96 @@ namespace ApexWin
             }, null);
         }
 
-        // ------------------------------------------------------------------
-        //  PÁGINA 4: Mini-Test FPS & Rendimiento (Persistente entre reinicios)
-        // ------------------------------------------------------------------
-        void LoadSavedBench()
+        // Limpieza de componentes con DISM: cancelable, salida en vivo en log3.
+        void RunDismCleanup()
         {
-            BenchResult saved = BenchResult.LoadBefore();
-            if (saved != null)
+            if (dismRunning || busy) return;
+            if (toolRunning)
             {
-                resBefore = saved;
-                lblBeforeStats.Text = string.Format(
-                    "1 · LÍNEA BASE GUARDADA ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
-                    saved.Timestamp, saved.DurationSec, saved.AvgFps, saved.P1Fps, saved.CpuScore, saved.ProcCount, U.Fmt(saved.FreeRamBytes));
-                lblBeforeStats.ForeColor = Ui.Txt;
-            }
-        }
-
-        Control BuildPage4()
-        {
-            TableLayoutPanel g = Ui.Grid(
-                new RowStyle(SizeType.Absolute, 42),
-                new RowStyle(SizeType.Percent, 100),
-                new RowStyle(SizeType.Absolute, 52),
-                new RowStyle(SizeType.Absolute, 130)
-            );
-
-            Label d = Ui.Lbl("Ejecuta primero «Test ANTES» (se guarda en disco para sobrevivir reinicios). Luego optimiza, reinicia si hace falta, y ejecuta «Test DESPUÉS» con la misma duración.", 9.5f, Ui.Muted, false);
-            d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
-            g.Controls.Add(d, 0, 0);
-
-            TableLayoutPanel mid = new TableLayoutPanel();
-            mid.Dock = DockStyle.Fill; mid.ColumnCount = 2; mid.RowCount = 1; mid.BackColor = Ui.Bg;
-            mid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
-            mid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-
-            benchCanvas = new RenderCanvas();
-            benchCanvas.Dock = DockStyle.Fill;
-            benchCanvas.BackColor = Color.FromArgb(12, 14, 18);
-            benchCanvas.Margin = new Padding(0, 4, 10, 4);
-            benchCanvas.Paint += BenchCanvas_Paint;
-            mid.Controls.Add(benchCanvas, 0, 0);
-
-            TableLayoutPanel cards = new TableLayoutPanel();
-            cards.Dock = DockStyle.Fill; cards.ColumnCount = 1; cards.RowCount = 3; cards.BackColor = Ui.Bg;
-            cards.RowStyles.Add(new RowStyle(SizeType.Percent, 33.33f));
-            cards.RowStyles.Add(new RowStyle(SizeType.Percent, 33.33f));
-            cards.RowStyles.Add(new RowStyle(SizeType.Percent, 33.33f));
-
-            lblBeforeStats = MakeStatCard("1 · LÍNEA BASE (ANTES)\nSin ejecutar todavía. Pulsa «▶ Test ANTES».", Ui.Card, Ui.Muted);
-            lblAfterStats  = MakeStatCard("2 · POST-OPTIMIZACIÓN (DESPUÉS)\nSin ejecutar todavía. Pulsa «▶ Test DESPUÉS».", Ui.Card, Ui.Muted);
-            lblDiffStats   = MakeStatCard("3 · RESULTADO COMPARATIVO\nEjecuta ambos tests para ver el % de mejora en FPS, P1 y RAM.", Ui.Panel, Ui.Txt);
-
-            cards.Controls.Add(lblBeforeStats, 0, 0);
-            cards.Controls.Add(lblAfterStats, 0, 1);
-            cards.Controls.Add(lblDiffStats, 0, 2);
-            mid.Controls.Add(cards, 1, 0);
-            g.Controls.Add(mid, 0, 1);
-
-            FlowLayoutPanel row = Ui.Row();
-            Label lblDur = Ui.Lbl("Duración:", 9.5f, Ui.Txt, true);
-            lblDur.AutoSize = true;
-            lblDur.Margin = new Padding(0, 9, 6, 0);
-
-            cmbBenchSec = new ComboBox();
-            cmbBenchSec.DropDownStyle = ComboBoxStyle.DropDownList;
-            cmbBenchSec.BackColor = Ui.Card;
-            cmbBenchSec.ForeColor = Ui.Txt;
-            cmbBenchSec.FlatStyle = FlatStyle.Flat;
-            cmbBenchSec.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            cmbBenchSec.Width = 185;
-            cmbBenchSec.Margin = new Padding(0, 6, 12, 0);
-            cmbBenchSec.Items.AddRange(new object[] {
-                "15 segundos (Rec.)",
-                "30 segundos (Largo)",
-                "60 segundos (Estrés)",
-                "6 segundos (Rápido)"
-            });
-            cmbBenchSec.SelectedIndex = 0;
-
-            btnBenchBefore = Ui.Btn("▶  Test ANTES", Ui.Accent, 138);
-            btnBenchAfter  = Ui.Btn("▶  Test DESPUÉS", Ui.Green, 148);
-            btnBenchStop   = Ui.Btn("■  Detener", Color.FromArgb(180, 50, 50), 102);
-            btnBenchCsv    = Ui.Btn("Exportar CSV", Ui.Card, 120);
-            btnBenchReset  = Ui.Btn("Borrar historial", Ui.Card, 125);
-
-            row.Controls.Add(lblDur);
-            row.Controls.Add(cmbBenchSec);
-            row.Controls.Add(btnBenchBefore);
-            row.Controls.Add(btnBenchAfter);
-            row.Controls.Add(btnBenchStop);
-            row.Controls.Add(btnBenchCsv);
-            row.Controls.Add(btnBenchReset);
-            g.Controls.Add(row, 0, 2);
-
-            log4 = Ui.LogBox();
-            g.Controls.Add(log4, 0, 3);
-
-            btnBenchBefore.Click += delegate { StartMiniBench(true); };
-            btnBenchAfter.Click  += delegate { StartMiniBench(false); };
-            btnBenchStop.Click   += delegate { benchCancel = true; };
-            btnBenchCsv.Click    += delegate { ExportBenchCsv(); };
-            btnBenchReset.Click  += delegate
-            {
-                BenchResult.ClearSaved();
-                resBefore = null; resAfter = null; liveFps = 0; benchPhase = 0;
-                lblBeforeStats.Text = "1 · LÍNEA BASE (ANTES)\nSin ejecutar todavía. Pulsa «▶ Test ANTES».";
-                lblBeforeStats.ForeColor = Ui.Muted;
-                lblAfterStats.Text = "2 · POST-OPTIMIZACIÓN (DESPUÉS)\nSin ejecutar todavía. Pulsa «▶ Test DESPUÉS».";
-                lblAfterStats.ForeColor = Ui.Muted;
-                lblDiffStats.Text = "3 · RESULTADO COMPARATIVO\nEjecuta ambos tests para ver el % de mejora en FPS, P1 y RAM.";
-                lblDiffStats.ForeColor = Ui.Txt;
-                benchCanvas.Invalidate();
-                RefreshButtons();
-                Ui.Append(log4, "Historial del Mini-Test eliminado.");
-            };
-
-            return g;
-        }
-
-        void ExportBenchCsv()
-        {
-            if (resBefore == null && resAfter == null)
-            {
-                MessageBox.Show(this, "Ejecuta al menos un Mini-Test antes de exportar.", "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "Hay un análisis (DISM / SFC / CHKDSK) en curso en la pestaña 5. Espera a que termine.", "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            using (SaveFileDialog sfd = new SaveFileDialog())
+            if (!U.IsAdmin())
             {
-                sfd.Title = "Exportar resultados del Mini-Test a CSV";
-                sfd.Filter = "Archivo CSV (*.csv)|*.csv";
-                sfd.FileName = "ApexWin_MiniTest_" + DateTime.Now.ToString("yyyyMMdd_HHmm") + ".csv";
-                if (sfd.ShowDialog(this) != DialogResult.OK) return;
+                Ui.Append(log3, "La limpieza de componentes requiere ejecutar ApexWin como Administrador.");
+                return;
+            }
+            if (MessageBox.Show(this, "Se ejecutará:\nDISM /Online /Cleanup-Image /StartComponentCleanup\n\n" +
+                "Borra versiones viejas de componentes que Windows Update ya reemplazó y libera espacio en C:.\n" +
+                "• Puede tardar VARIOS MINUTOS (a veces más de 10) y parecer detenido en algún porcentaje.\n" +
+                "• Después no se podrán desinstalar las actualizaciones ya instaladas.\n" +
+                "• Si lo detienes, la limpieza queda incompleta pero se puede repetir sin problema.\n\n¿Continuar?",
+                "Limpieza de componentes (DISM)", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            dismRunning = true;
+            dismCancel = false;
+            RefreshButtons();
+            RefreshDiagButtons();
+            Ui.Append(log3, "▶ Limpieza de componentes (DISM /Online /Cleanup-Image /StartComponentCleanup)...");
+
+            object lk = new object();
+            string lastLine = "";
+            DateTime lastProgress = DateTime.MinValue;
+            Action<string> onLine = delegate(string raw)
+            {
+                string l = (raw ?? "").Replace("\0", "").Trim();
+                if (l.Length == 0) return;
+                lock (lk)
+                {
+                    if (l == lastLine) return;
+                    if (l.IndexOf('%') >= 0)
+                    {
+                        if ((DateTime.Now - lastProgress).TotalSeconds < 3) return;
+                        lastProgress = DateTime.Now;
+                    }
+                    lastLine = l;
+                }
+                Ui.Append(log3, "   " + l);
+            };
+
+            Thread t = new Thread(delegate()
+            {
+                long before = -1, after = -1;
+                try { before = new DriveInfo(Path.GetPathRoot(Cleaner.Win)).AvailableFreeSpace; }
+                catch (Exception ex) { Ui.Append(log3, "   (no se pudo leer el espacio libre: " + ex.Message + ")"); }
                 try
                 {
-                    List<string> lines = new List<string>();
-                    lines.Add("Etiqueta,Fecha,Duracion_s,FPS_Promedio,P1_Low_FPS,Frametime_ms,CPU_Score,Procesos,RAM_Disponible_MB");
-                    BenchResult[] arr = { resBefore, resAfter };
-                    foreach (BenchResult r in arr)
+                    int ec = U.RunCancelable(U.SysExe("dism.exe"), "/Online /Cleanup-Image /StartComponentCleanup", null, delegate { return dismCancel; }, onLine);
+                    if (ec == -3)
                     {
-                        if (r == null) continue;
-                        lines.Add(string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3:0.00},{4:0.00},{5:0.00},{6},{7},{8:0.0}",
-                            r.Label, r.Timestamp, r.DurationSec, r.AvgFps, r.P1Fps, r.AvgFrameMs, r.CpuScore, r.ProcCount, r.FreeRamBytes / 1048576.0));
+                        int kec;
+                        U.Run(U.SysExe("taskkill.exe"), "/F /IM DismHost.exe", 15000, out kec);
+                        Ui.Append(log3, "■ DISM detenido por el usuario. La limpieza quedó incompleta, pero Windows sigue funcionando normal y se puede volver a ejecutar sin problema.");
                     }
-                    File.WriteAllLines(sfd.FileName, lines.ToArray(), Encoding.UTF8);
-                    Ui.Append(log4, "✔ Resultados exportados a: " + sfd.FileName);
-                }
-                catch (Exception ex) { Ui.Append(log4, "ERROR exportando CSV: " + ex.Message); }
-            }
-        }
-
-        int SelectedBenchSeconds()
-        {
-            if (cmbBenchSec == null) return 15;
-            switch (cmbBenchSec.SelectedIndex)
-            {
-                case 0: return 15;
-                case 1: return 30;
-                case 2: return 60;
-                case 3: return 6;
-                default: return 15;
-            }
-        }
-
-        Label MakeStatCard(string text, Color back, Color fore)
-        {
-            Label l = new Label();
-            l.Dock = DockStyle.Fill; l.BackColor = back; l.ForeColor = fore;
-            l.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            l.Padding = new Padding(12, 8, 12, 8);
-            l.Margin = new Padding(0, 4, 0, 4);
-            l.TextAlign = ContentAlignment.MiddleLeft;
-            l.Text = text;
-            return l;
-        }
-
-        void BenchCanvas_Paint(object sender, PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            int w = benchCanvas.Width;
-            int h = benchCanvas.Height;
-            if (w <= 0 || h <= 0) return;
-
-            lock (benchLock)
-            {
-                if (partX != null && partBrushes != null && benchPhase == 2)
-                {
-                    for (int i = 0; i < partX.Length; i++)
+                    else
                     {
-                        g.FillEllipse(partBrushes[i], partX[i], partY[i], 7, 7);
-                        if (i > 0 && i % 4 == 0 && partPens != null)
-                            g.DrawLine(partPens[i], partX[i], partY[i], partX[i - 1], partY[i - 1]);
+                        try { after = new DriveInfo(Path.GetPathRoot(Cleaner.Win)).AvailableFreeSpace; }
+                        catch (Exception ex) { Ui.Append(log3, "   (no se pudo leer el espacio libre: " + ex.Message + ")"); }
+                        string freed = (before >= 0 && after >= 0) ? "  Espacio recuperado en C: " + U.Fmt(Math.Max(0, after - before)) : "";
+                        Ui.Append(log3, (ec == 0 ? "■ Limpieza de componentes terminada." : "■ DISM terminó con código " + ec + " (revisa los mensajes de arriba).") + freed);
                     }
-                    using (Font fBig = new Font("Consolas", 13.5f, FontStyle.Bold))
-                    using (SolidBrush brTxt = new SolidBrush(Color.FromArgb(90, 230, 150)))
-                        g.DrawString(string.Format("FPS EN VIVO: {0:0.0} FPS   |   Restante: {1}s", liveFps, benchSecLeft), fBig, brTxt, 14, 14);
-                    return;
                 }
-            }
-
-            string title = benchPhase == 1
-                ? "MIDIENDO RENDIMIENTO DE CPU MULTI-NÚCLEO..."
-                : "VISOR DE ESTRÉS DE CUADROS (2D / FRAMETIME)\n\nElige duración (6s / 15s / 30s / 60s) y pulsa «Test ANTES» o «Test DESPUÉS»";
-            using (Font f = new Font("Segoe UI", 10.5f, FontStyle.Bold))
-            using (SolidBrush br = new SolidBrush(Ui.Muted))
-            using (StringFormat sf = new StringFormat())
-            {
-                sf.Alignment = StringAlignment.Center;
-                sf.LineAlignment = StringAlignment.Center;
-                g.DrawString(title, f, br, new RectangleF(10, 10, w - 20, h - 20), sf);
-            }
-        }
-
-        void DisposeBenchGdi()
-        {
-            lock (benchLock)
-            {
-                if (partBrushes != null)
-                {
-                    foreach (SolidBrush b in partBrushes) if (b != null) b.Dispose();
-                    partBrushes = null;
-                }
-                if (partPens != null)
-                {
-                    foreach (Pen p in partPens) if (p != null) p.Dispose();
-                    partPens = null;
-                }
-            }
-        }
-
-        void StartMiniBench(bool isBefore)
-        {
-            if (busy) return;
-            string label = isBefore ? "ANTES" : "DESPUÉS";
-            int renderSec = SelectedBenchSeconds();
-            benchCancel = false;
-            benchRunning = true;
-
-            RunAsync(log4, delegate(Action<string> log)
-            {
+                catch (Exception ex) { Ui.Append(log3, "ERROR en la limpieza de componentes: " + ex.Message); }
                 try
                 {
-                    log("Iniciando Mini-Test [" + label + "] (" + renderSec + " segundos de renderizado)...");
-
-                    int procCount = Process.GetProcesses().Length;
-                    long totRam, availRam, stRam, freeRam;
-                    Mem.Get(out totRam, out availRam, out stRam, out freeRam);
-                    log("   Procesos activos: " + procCount + "  |  RAM disponible: " + U.Fmt(availRam));
-
-                    benchPhase = 1;
-                    try { BeginInvoke((Action)delegate { if (!IsDisposed) benchCanvas.Invalidate(); }); } catch { }
-                    log("   Ejecutando prueba de estrés de CPU (3.0 s)...");
-                    long cpuOps = 0;
-                    Stopwatch swCpu = Stopwatch.StartNew();
-                    Parallel.For(0, Environment.ProcessorCount, delegate(int core)
-                    {
-                        long localOps = 0;
-                        double acc = 1.0001 + core;
-                        while (swCpu.ElapsedMilliseconds < 3000 && !benchCancel)
-                        {
-                            for (int k = 0; k < 5000; k++)
-                            {
-                                acc = Math.Sqrt(acc * 1.000001 + 0.5);
-                                if (acc > 10000.0) acc = 1.0001;
-                            }
-                            localOps += 5000;
-                        }
-                        Interlocked.Add(ref cpuOps, localOps);
-                    });
-                    if (benchCancel) { log("Mini-Test cancelado por el usuario."); return; }
-
-                    int cpuScore = (int)(cpuOps / 100000L);
-                    log("   Puntaje CPU: " + cpuScore + " pts");
-
-                    int count = 650;
-                    Random rnd = new Random(42);
-                    int cw = Math.Max(300, benchCanvas.Width);
-                    int ch = Math.Max(200, benchCanvas.Height);
-
-                    lock (benchLock)
-                    {
-                        partX = new float[count];
-                        partY = new float[count];
-                        partVx = new float[count];
-                        partVy = new float[count];
-                        partCol = new Color[count];
-                        partBrushes = new SolidBrush[count];
-                        partPens = new Pen[count];
-                        for (int i = 0; i < count; i++)
-                        {
-                            partX[i] = rnd.Next(10, cw - 20);
-                            partY[i] = rnd.Next(10, ch - 20);
-                            partVx[i] = (float)(rnd.NextDouble() * 6.0 - 3.0);
-                            partVy[i] = (float)(rnd.NextDouble() * 6.0 - 3.0);
-                            partCol[i] = Color.FromArgb(200, rnd.Next(60, 255), rnd.Next(120, 255), 255);
-                            partBrushes[i] = new SolidBrush(partCol[i]);
-                            if (i > 0 && i % 4 == 0) partPens[i] = new Pen(Color.FromArgb(45, partCol[i]), 1f);
-                        }
-                        benchPhase = 2;
-                        benchSecLeft = renderSec;
-                    }
-
-                    log("   Ejecutando prueba de renderizado y frametime (" + renderSec + " s)...");
-                    long targetMs = renderSec * 1000L;
-                    List<double> frameTimesMs = new List<double>(renderSec * 500);
-                    Stopwatch swRender = Stopwatch.StartNew();
-                    Stopwatch swFrame = Stopwatch.StartNew();
-                    long lastUi = 0;
-
-                    while (swRender.ElapsedMilliseconds < targetMs && !benchCancel)
-                    {
-                        if (IsDisposed || !IsHandleCreated) break;
-                        swFrame.Restart();
-                        int w = Math.Max(100, benchCanvas.Width);
-                        int h = Math.Max(100, benchCanvas.Height);
-
-                        lock (benchLock)
-                        {
-                            for (int i = 0; i < count; i++)
-                            {
-                                partX[i] += partVx[i];
-                                partY[i] += partVy[i];
-                                if (partX[i] < 4 || partX[i] > w - 12) partVx[i] = -partVx[i];
-                                if (partY[i] < 4 || partY[i] > h - 12) partVy[i] = -partVy[i];
-                            }
-                        }
-
-                        try
-                        {
-                            IAsyncResult ar = BeginInvoke((Action)delegate
-                            {
-                                if (!benchCanvas.IsDisposed)
-                                {
-                                    benchCanvas.Invalidate();
-                                    benchCanvas.Update();
-                                }
-                            });
-                            while (!ar.IsCompleted && !benchCancel && !IsDisposed)
-                                ar.AsyncWaitHandle.WaitOne(20);
-                        }
-                        catch { break; }
-
-                        double dt = swFrame.Elapsed.TotalMilliseconds;
-                        if (dt < 0.05) dt = 0.05;
-                        frameTimesMs.Add(dt);
-
-                        if (swRender.ElapsedMilliseconds - lastUi >= 200)
-                        {
-                            liveFps = 1000.0 / dt;
-                            benchSecLeft = Math.Max(0, (int)((targetMs - swRender.ElapsedMilliseconds) / 1000L));
-                            lastUi = swRender.ElapsedMilliseconds;
-                        }
-                    }
-
-                    if (benchCancel) { log("Mini-Test cancelado por el usuario."); return; }
-
-                    double avgMs = 0;
-                    foreach (double d in frameTimesMs) avgMs += d;
-                    avgMs = frameTimesMs.Count > 0 ? (avgMs / frameTimesMs.Count) : 16.6;
-                    double avgFps = 1000.0 / avgMs;
-
-                    frameTimesMs.Sort();
-                    int p1Idx = Math.Max(0, (int)(frameTimesMs.Count * 0.99) - 1);
-                    double p1Ms = frameTimesMs.Count > 0 ? frameTimesMs[p1Idx] : avgMs;
-                    double p1Fps = 1000.0 / p1Ms;
-
-                    BenchResult res = new BenchResult();
-                    res.Label = label;
-                    res.Timestamp = DateTime.Now.ToString("dd/MM HH:mm");
-                    res.DurationSec = renderSec;
-                    res.AvgFps = avgFps;
-                    res.P1Fps = p1Fps;
-                    res.AvgFrameMs = avgMs;
-                    res.CpuScore = cpuScore;
-                    res.ProcCount = procCount;
-                    res.FreeRamBytes = availRam;
-
-                    if (isBefore)
-                    {
-                        res.SaveAsBefore();
-                        log("✔ Línea base ANTES guardada en disco (puedes reiniciar la PC sin perderla).");
-                    }
-
-                    log(string.Format("✔ Resultado [{0}]: {1:0.0} FPS prom | P1: {2:0.0} FPS | Frametime: {3:0.00} ms | CPU: {4} pts",
-                        label, res.AvgFps, res.P1Fps, res.AvgFrameMs, res.CpuScore));
-
                     BeginInvoke((Action)delegate
                     {
-                        if (isBefore)
-                        {
-                            resBefore = res;
-                            lblBeforeStats.Text = string.Format("1 · LÍNEA BASE GUARDADA ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
-                                res.Timestamp, res.DurationSec, res.AvgFps, res.P1Fps, res.CpuScore, res.ProcCount, U.Fmt(res.FreeRamBytes));
-                            lblBeforeStats.ForeColor = Ui.Txt;
-                        }
-                        else
-                        {
-                            resAfter = res;
-                            lblAfterStats.Text = string.Format("2 · POST-OPTIMIZACIÓN ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
-                                res.Timestamp, res.DurationSec, res.AvgFps, res.P1Fps, res.CpuScore, res.ProcCount, U.Fmt(res.FreeRamBytes));
-                            lblAfterStats.ForeColor = Color.FromArgb(90, 210, 140);
-                        }
-                        UpdateBenchComparison();
+                        dismRunning = false;
+                        RefreshButtons();
+                        RefreshDiagButtons();
+                        if (closeAfterTool && !toolRunning) Close();
                     });
                 }
-                finally
-                {
-                    benchPhase = 0;
-                    benchRunning = false;
-                    DisposeBenchGdi();
-                    try { BeginInvoke((Action)delegate { if (!IsDisposed) { benchCanvas.Invalidate(); RefreshButtons(); } }); } catch { }
-                }
-            }, null);
-        }
-
-        void UpdateBenchComparison()
-        {
-            if (resBefore == null || resAfter == null) return;
-
-            double diffFpsPct = ((resAfter.AvgFps - resBefore.AvgFps) / Math.Max(1.0, resBefore.AvgFps)) * 100.0;
-            double diffP1Pct  = ((resAfter.P1Fps - resBefore.P1Fps) / Math.Max(1.0, resBefore.P1Fps)) * 100.0;
-            int diffProcs     = resAfter.ProcCount - resBefore.ProcCount;
-            long diffRam      = resAfter.FreeRamBytes - resBefore.FreeRamBytes;
-
-            string signFps = diffFpsPct >= 0 ? "+" : "";
-            string signP1  = diffP1Pct >= 0 ? "+" : "";
-            string signRam = diffRam >= 0 ? "+" : "-";
-            string warnDur = (resBefore.DurationSec != resAfter.DurationSec)
-                ? string.Format("  [Aviso: {0}s vs {1}s]", resBefore.DurationSec, resAfter.DurationSec)
-                : "";
-
-            lblDiffStats.Text = string.Format(
-                "3 · RESULTADO COMPARATIVO (ANTES vs DESPUÉS){9}\nFPS Promedio: {0}{1:0.0}% ({2:0.0} -> {3:0.0})   |   1% Low (P1): {4}{5:0.0}%\nProcesos: {6:+#;-#;0}   |   RAM Disponible: {7}{8}",
-                signFps, diffFpsPct, resBefore.AvgFps, resAfter.AvgFps,
-                signP1, diffP1Pct,
-                diffProcs,
-                signRam, U.Fmt(Math.Abs(diffRam)),
-                warnDur
-            );
-            lblDiffStats.ForeColor = diffFpsPct >= 0 ? Color.FromArgb(90, 225, 145) : Ui.Warn;
+                catch (Exception ex) { Debug.WriteLine("RunDismCleanup: " + ex.Message); }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         // ------------------------------------------------------------------
-        //  PÁGINA 5: Auditoría Real de Cuellos de Botella de Hardware
+        //  PÁGINA 4: Auditoría Real de Cuellos de Botella de Hardware
         // ------------------------------------------------------------------
-        Control BuildPage5()
+        Control BuildPageAudit()
         {
             TableLayoutPanel g = Ui.Grid(
                 new RowStyle(SizeType.Absolute, 44),
@@ -4330,31 +5793,225 @@ namespace ApexWin
                     BeginInvoke((Action)delegate
                     {
                         auditPanel.Controls.Clear();
+                        int w = Math.Max(700, auditPanel.ClientSize.Width - 40);
                         foreach (AuditItem it in items)
-                        {
-                            Panel card = new Panel();
-                            card.Width = Math.Max(700, auditPanel.ClientSize.Width - 40);
-                            card.Height = 92;
-                            card.BackColor = Ui.Card;
-                            card.Margin = new Padding(0, 0, 0, 10);
-                            card.Padding = new Padding(12, 8, 12, 8);
-
-                            Label lTitle = Ui.Lbl(it.Title + "   —   " + it.Status, 10f, it.IsWarning ? Ui.Warn : Color.FromArgb(90, 220, 145), true);
-                            lTitle.UseMnemonic = false;
-                            lTitle.Dock = DockStyle.Top;
-                            lTitle.Height = 24;
-
-                            Label lDet = Ui.Lbl(it.Detail, 9f, Ui.Txt, false);
-                            lDet.UseMnemonic = false;
-                            lDet.Dock = DockStyle.Fill;
-
-                            card.Controls.Add(lDet);
-                            card.Controls.Add(lTitle);
-                            auditPanel.Controls.Add(card);
-                        }
+                            auditPanel.Controls.Add(Ui.AuditCard(it, w));
                     });
                 }
                 catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        // ------------------------------------------------------------------
+        //  PÁGINA 5: Diagnóstico del sistema (solo lectura)
+        // ------------------------------------------------------------------
+        Control BuildPageDiag()
+        {
+            TableLayoutPanel g = Ui.Grid(
+                new RowStyle(SizeType.Absolute, 44),
+                new RowStyle(SizeType.Percent, 100),
+                new RowStyle(SizeType.Absolute, 52),
+                new RowStyle(SizeType.Absolute, 120)
+            );
+
+            Label d = Ui.Lbl("Diagnóstico de solo lectura: eventos críticos del último mes, dispositivos con error, salud de discos, espacio libre, driver de video y seguridad de la plataforma. Nada de esta pestaña modifica el sistema.", 9.5f, Ui.Muted, false);
+            d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
+            g.Controls.Add(d, 0, 0);
+
+            FlowLayoutPanel panel = new FlowLayoutPanel();
+            panel.Dock = DockStyle.Fill;
+            panel.FlowDirection = FlowDirection.TopDown;
+            panel.WrapContents = false;
+            panel.AutoScroll = true;
+            panel.BackColor = Ui.Panel;
+            panel.Margin = new Padding(0, 6, 0, 0);
+            panel.Padding = new Padding(10);
+            g.Controls.Add(panel, 0, 1);
+
+            FlowLayoutPanel row = Ui.Row();
+            btnReDiag = Ui.Btn("Re-analizar", Ui.Accent, 130);
+            btnStopDiag = Ui.Btn("Detener", Ui.Orange, 100);
+            btnDismCheck = Ui.Btn("DISM CheckHealth", Ui.Card, 160);
+            btnSfcVerify = Ui.Btn("SFC /verifyonly", Ui.Card, 145);
+            btnChkdskScan = Ui.Btn("CHKDSK /scan", Ui.Card, 135);
+            btnStopDiag.Margin = new Padding(0, 0, 30, 0);
+            row.Controls.Add(btnReDiag); row.Controls.Add(btnStopDiag);
+            row.Controls.Add(btnDismCheck); row.Controls.Add(btnSfcVerify); row.Controls.Add(btnChkdskScan);
+            g.Controls.Add(row, 0, 2);
+
+            logDiag = Ui.LogBox();
+            g.Controls.Add(logDiag, 0, 3);
+
+            tip.SetToolTip(btnDismCheck, "Comprueba si el almacén de componentes de Windows está marcado como dañado. Solo lectura, tarda segundos.");
+            tip.SetToolTip(btnSfcVerify, "Verifica la integridad de los archivos de sistema SIN repararlos. Tarda varios minutos.");
+            tip.SetToolTip(btnChkdskScan, "Analiza el sistema de archivos de la unidad del sistema en línea, sin reiniciar. Tarda varios minutos.");
+
+            List<AuditSection> secs = new List<AuditSection>();
+            secs.Add(new AuditSection("Espacio libre", Diag.FreeSpace));
+            secs.Add(new AuditSection("Driver de video", Diag.GpuDriver));
+            secs.Add(new AuditSection("Secure Boot, TPM, antivirus y firewall", Diag.Platform));
+            secs.Add(new AuditSection("Dispositivos con error", Diag.Devices));
+            secs.Add(new AuditSection("Salud de discos", Diag.Disks));
+            secs.Add(new AuditSection("Eventos críticos de los últimos 30 días", Diag.Events));
+            diagRunner = new AuditRunner(this, panel, logDiag, secs);
+            diagRunner.StateChanged = RefreshDiagButtons;
+
+            btnReDiag.Click += delegate { diagRunner.Start(); };
+            btnStopDiag.Click += delegate
+            {
+                diagRunner.Cancel();
+                if (toolRunning) toolCancel = true;
+            };
+
+            string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\');
+            btnDismCheck.Click += delegate
+            {
+                RunDiagTool("DISM CheckHealth", U.SysExe("dism.exe"), "/Online /Cleanup-Image /CheckHealth", null,
+                    "Se ejecutará DISM /Online /Cleanup-Image /CheckHealth.\n\nSolo consulta si la imagen de Windows está marcada como dañada; no repara ni modifica nada. Tarda unos segundos.");
+            };
+            btnSfcVerify.Click += delegate
+            {
+                // sfc.exe escribe su salida en UTF-16 cuando se redirige
+                RunDiagTool("SFC /verifyonly", U.SysExe("sfc.exe"), "/verifyonly", Encoding.Unicode,
+                    "Se ejecutará sfc /verifyonly.\n\nVerifica los archivos protegidos de Windows SIN repararlos. Puede tardar entre 5 y 15 minutos y usar bastante disco. Puedes detenerlo con «Detener».");
+            };
+            btnChkdskScan.Click += delegate
+            {
+                RunDiagTool("CHKDSK " + sysDrive + " /scan", U.SysExe("chkdsk.exe"), sysDrive + " /scan", null,
+                    "Se ejecutará chkdsk " + sysDrive + " /scan.\n\nAnaliza el sistema de archivos en línea, sin reiniciar ni bloquear la unidad. Si encuentra errores te indicará cómo repararlos, pero no los repara por su cuenta. Puede tardar varios minutos. Puedes detenerlo con «Detener».");
+            };
+
+            RefreshDiagButtons();
+            return g;
+        }
+
+        // ------------------------------------------------------------------
+        //  PÁGINA 6: Auditoría de registro y persistencia (solo lectura)
+        // ------------------------------------------------------------------
+        Control BuildPageSec()
+        {
+            TableLayoutPanel g = Ui.Grid(
+                new RowStyle(SizeType.Absolute, 44),
+                new RowStyle(SizeType.Percent, 100),
+                new RowStyle(SizeType.Absolute, 52),
+                new RowStyle(SizeType.Absolute, 100)
+            );
+
+            Label d = Ui.Lbl("Revisa los lugares donde un programa puede quedarse arrancando con Windows o desactivar protecciones: Run/RunOnce, Winlogon, IFEO, AppInit_DLLs, exclusiones de Defender y archivo hosts. Solo lectura: ApexWin no borra ni cambia nada aquí.", 9.5f, Ui.Muted, false);
+            d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
+            g.Controls.Add(d, 0, 0);
+
+            FlowLayoutPanel panel = new FlowLayoutPanel();
+            panel.Dock = DockStyle.Fill;
+            panel.FlowDirection = FlowDirection.TopDown;
+            panel.WrapContents = false;
+            panel.AutoScroll = true;
+            panel.BackColor = Ui.Panel;
+            panel.Margin = new Padding(0, 6, 0, 0);
+            panel.Padding = new Padding(10);
+            g.Controls.Add(panel, 0, 1);
+
+            FlowLayoutPanel row = Ui.Row();
+            btnReSec = Ui.Btn("Re-analizar", Ui.Accent, 130);
+            btnStopSec = Ui.Btn("Detener", Ui.Orange, 100);
+            row.Controls.Add(btnReSec); row.Controls.Add(btnStopSec);
+            g.Controls.Add(row, 0, 2);
+
+            RichTextBox logSec = Ui.LogBox();
+            g.Controls.Add(logSec, 0, 3);
+
+            List<AuditSection> secs = new List<AuditSection>();
+            secs.Add(new AuditSection("Programas de inicio (Run / RunOnce)", SecAudit.RunKeys));
+            secs.Add(new AuditSection("Winlogon (Shell / Userinit)", SecAudit.Winlogon));
+            secs.Add(new AuditSection("Image File Execution Options", SecAudit.Ifeo));
+            secs.Add(new AuditSection("AppInit_DLLs", SecAudit.AppInit));
+            secs.Add(new AuditSection("Exclusiones de Defender", SecAudit.DefenderExclusions));
+            secs.Add(new AuditSection("Archivo hosts", SecAudit.Hosts));
+            secRunner = new AuditRunner(this, panel, logSec, secs);
+            secRunner.StateChanged = RefreshSecButtons;
+
+            btnReSec.Click += delegate { secRunner.Start(); };
+            btnStopSec.Click += delegate { secRunner.Cancel(); };
+            RefreshSecButtons();
+            return g;
+        }
+
+        void RefreshSecButtons()
+        {
+            if (btnReSec == null) return;
+            bool r = secRunner != null && secRunner.Running;
+            btnReSec.Enabled = !r;
+            btnStopSec.Enabled = r;
+            btnReSec.Cursor = btnReSec.Enabled ? Cursors.Hand : Cursors.Default;
+            btnStopSec.Cursor = btnStopSec.Enabled ? Cursors.Hand : Cursors.Default;
+        }
+
+        void RefreshDiagButtons()
+        {
+            if (btnReDiag == null) return;
+            bool analyzing = diagRunner != null && diagRunner.Running;
+            btnReDiag.Enabled = !analyzing;
+            btnStopDiag.Enabled = analyzing || toolRunning;
+            btnDismCheck.Enabled = !toolRunning && !dismRunning;
+            btnSfcVerify.Enabled = !toolRunning && !dismRunning;
+            btnChkdskScan.Enabled = !toolRunning && !dismRunning;
+            foreach (Button b in new Button[] { btnReDiag, btnStopDiag, btnDismCheck, btnSfcVerify, btnChkdskScan })
+                b.Cursor = b.Enabled ? Cursors.Hand : Cursors.Default;
+        }
+
+        void RunDiagTool(string title, string file, string args, Encoding enc, string confirm)
+        {
+            if (toolRunning || dismRunning) return;
+            if (MessageBox.Show(this, confirm + "\n\n¿Continuar?", title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            toolRunning = true;
+            toolCancel = false;
+            RefreshDiagButtons();
+            Ui.Append(logDiag, "▶ " + title + "  (" + Path.GetFileName(file) + " " + args + ")");
+
+            object lk = new object();
+            string lastLine = "";
+            DateTime lastProgress = DateTime.MinValue;
+            Action<string> onLine = delegate(string raw)
+            {
+                string l = (raw ?? "").Replace("\0", "").Trim();
+                if (l.Length == 0) return;
+                lock (lk)
+                {
+                    if (l == lastLine) return;
+                    // Las líneas de progreso (con %) se muestran como mucho cada 3 segundos
+                    if (l.IndexOf('%') >= 0)
+                    {
+                        if ((DateTime.Now - lastProgress).TotalSeconds < 3) return;
+                        lastProgress = DateTime.Now;
+                    }
+                    lastLine = l;
+                }
+                Ui.Append(logDiag, "   " + l);
+            };
+
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    int ec = U.RunCancelable(file, args, enc, delegate { return toolCancel; }, onLine);
+                    if (ec == -3) Ui.Append(logDiag, "■ " + title + " detenido por el usuario (no se modificó nada).");
+                    else Ui.Append(logDiag, "■ " + title + " terminó (código de salida " + ec + ").");
+                }
+                catch (Exception ex) { Ui.Append(logDiag, "ERROR " + title + ": " + ex.Message); }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        toolRunning = false;
+                        RefreshDiagButtons();
+                        RefreshButtons();
+                        if (closeAfterTool && !dismRunning) Close();
+                    });
+                }
+                catch (Exception ex) { Debug.WriteLine("RunDiagTool: " + ex.Message); }
             });
             t.IsBackground = true;
             t.Start();
