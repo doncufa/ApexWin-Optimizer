@@ -1,0 +1,11 @@
+# Ejecutable compilado (publicar como GitHub Release en lugar de versionarlo)
+ApexWin.exe
+ApexWin_*.exe
+*.pdb
+
+# Archivos temporales de IDE / compilación
+.vs/
+*.user
+*.suo
+bin/
+obj/

@@ -11,9 +11,11 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -24,7 +26,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("ApexWin Optimizer & Launcher")]
 [assembly: AssemblyProduct("ApexWin")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace ApexWin
 {
@@ -48,6 +50,46 @@ namespace ApexWin
 
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         public struct SHQUERYRBINFO { public int cbSize; public long i64Size; public long i64NumItems; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+        public struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+        public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
@@ -159,6 +201,142 @@ namespace ApexWin
     }
 
     // ========================================================================
+    //  Auto-Updater desde GitHub Releases (HTTPS + verificación SHA256)
+    // ========================================================================
+    class UpdateInfo
+    {
+        public string LatestTag = "";
+        public string DownloadUrl = "";
+        public string Sha256Url = "";
+        public bool HasUpdate;
+    }
+
+    static class Updater
+    {
+        public const string CurrentVersion = "1.6.0";
+        const string ApiUrl = "https://api.github.com/repos/doncufa/ApexWin-Optimizer/releases/latest";
+
+        public static bool IsAllowedUrl(string url)
+        {
+            Uri uri;
+            if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (!uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+            string host = uri.Host.ToLowerInvariant();
+            return host == "github.com" || host == "objects.githubusercontent.com";
+        }
+
+        static string ComputeSha256(string filePath)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream fs = File.OpenRead(filePath))
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder(64);
+                foreach (byte b in hash) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+                return sb.ToString();
+            }
+        }
+
+        public static UpdateInfo Check()
+        {
+            UpdateInfo info = new UpdateInfo();
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ApiUrl);
+                req.UserAgent = "ApexWin-Updater";
+                req.Timeout = 7000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    Match mTag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                    Match mUrl = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.exe)\"", RegexOptions.IgnoreCase);
+                    Match mSha = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.sha256)\"", RegexOptions.IgnoreCase);
+                    if (mTag.Success && mUrl.Success)
+                    {
+                        string tag = mTag.Groups[1].Value.Trim();
+                        string dlUrl = mUrl.Groups[1].Value.Trim();
+                        string shaUrl = mSha.Success ? mSha.Groups[1].Value.Trim() : "";
+                        if (!IsAllowedUrl(dlUrl)) return info;
+                        if (shaUrl.Length > 0 && !IsAllowedUrl(shaUrl)) shaUrl = "";
+
+                        info.LatestTag = tag;
+                        info.DownloadUrl = dlUrl;
+                        info.Sha256Url = shaUrl;
+                        string cleanRemote = tag.TrimStart('v', 'V');
+                        Version vRemote, vLocal;
+                        if (Version.TryParse(cleanRemote, out vRemote) && Version.TryParse(CurrentVersion, out vLocal))
+                            info.HasUpdate = (vRemote > vLocal);
+                    }
+                }
+            }
+            catch { }
+            return info;
+        }
+
+        public static void DownloadAndRestart(string downloadUrl, string sha256Url)
+        {
+            if (!IsAllowedUrl(downloadUrl))
+                throw new Exception("URL de descarga no permitida. Solo se aceptan enlaces HTTPS de GitHub.");
+            if (!IsAllowedUrl(sha256Url))
+                throw new Exception("El release no incluye un archivo .sha256 válido en GitHub. Actualización abortada por seguridad.");
+
+            Directory.CreateDirectory(Journal.Dir);
+            string tempExe = Path.Combine(Journal.Dir, "ApexWin_update.exe");
+            if (File.Exists(tempExe)) File.Delete(tempExe);
+
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            string expectedHash;
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "ApexWin-Updater");
+                string shaText = wc.DownloadString(sha256Url);
+                Match mh = Regex.Match(shaText ?? "", "\\b([0-9a-fA-F]{64})\\b");
+                if (!mh.Success)
+                    throw new Exception("No se encontró un hash SHA256 válido en el archivo .sha256 del release.");
+                expectedHash = mh.Groups[1].Value.ToLowerInvariant();
+                wc.DownloadFile(downloadUrl, tempExe);
+            }
+
+            if (!File.Exists(tempExe) || new FileInfo(tempExe).Length < 30000)
+            {
+                try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+                throw new Exception("El archivo descargado está incompleto o corrupto.");
+            }
+
+            string actualHash = ComputeSha256(tempExe);
+            if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(tempExe); } catch { }
+                throw new Exception("Verificación SHA256 fallida: el archivo descargado no coincide con el hash del release. Actualización abortada.");
+            }
+
+            string currentExe = Application.ExecutablePath;
+            string batFile = Path.Combine(Journal.Dir, "apply_update.cmd");
+            int pid = Process.GetCurrentProcess().Id;
+
+            string[] script = {
+                "@echo off",
+                "timeout /t 1 /nobreak >nul",
+                "taskkill /F /PID " + pid + " >nul 2>&1",
+                "timeout /t 1 /nobreak >nul",
+                "copy /Y \"" + tempExe + "\" \"" + currentExe + "\" >nul",
+                "del /F /Q \"" + tempExe + "\" >nul 2>&1",
+                "start \"\" \"" + currentExe + "\"",
+                "del /F /Q \"%~f0\" >nul 2>&1"
+            };
+            File.WriteAllLines(batFile, script, Encoding.Default);
+
+            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + batFile + "\"");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            Process.Start(psi);
+            Environment.Exit(0);
+        }
+    }
+
+    // ========================================================================
     //  Diario de cambios (para "Revertir Cambios") y registro de Windows
     // ========================================================================
     static class Journal
@@ -191,15 +369,27 @@ namespace ApexWin
 
         static string Encode(object o, RegistryValueKind kind)
         {
-            if (kind == RegistryValueKind.DWord) return Convert.ToInt32(o).ToString();
+            if (kind == RegistryValueKind.DWord) return Convert.ToInt32(o).ToString(CultureInfo.InvariantCulture);
+            if (kind == RegistryValueKind.QWord) return Convert.ToInt64(o).ToString(CultureInfo.InvariantCulture);
             if (kind == RegistryValueKind.Binary) return Convert.ToBase64String((byte[])o);
+            if (kind == RegistryValueKind.MultiString)
+            {
+                string[] arr = o as string[] ?? new string[0];
+                return Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\0", arr)));
+            }
             return Convert.ToBase64String(Encoding.UTF8.GetBytes(Convert.ToString(o)));
         }
 
         static object Decode(string s, RegistryValueKind kind)
         {
-            if (kind == RegistryValueKind.DWord) return int.Parse(s);
+            if (kind == RegistryValueKind.DWord) return int.Parse(s, CultureInfo.InvariantCulture);
+            if (kind == RegistryValueKind.QWord) return long.Parse(s, CultureInfo.InvariantCulture);
             if (kind == RegistryValueKind.Binary) return Convert.FromBase64String(s);
+            if (kind == RegistryValueKind.MultiString)
+            {
+                string joined = Encoding.UTF8.GetString(Convert.FromBase64String(s));
+                return joined.Length == 0 ? new string[0] : joined.Split('\0');
+            }
             return Encoding.UTF8.GetString(Convert.FromBase64String(s));
         }
 
@@ -242,6 +432,21 @@ namespace ApexWin
                     if (k == null) return def;
                     object o = k.GetValue(name);
                     return o == null ? def : Convert.ToInt32(o);
+                }
+            }
+            catch { return def; }
+        }
+
+        public static string ReadStr(string hive, string sub, string name, string def)
+        {
+            try
+            {
+                using (RegistryKey b = Base(hive))
+                using (RegistryKey k = b.OpenSubKey(sub))
+                {
+                    if (k == null) return def;
+                    object o = k.GetValue(name);
+                    return o == null ? def : Convert.ToString(o);
                 }
             }
             catch { return def; }
@@ -370,6 +575,14 @@ namespace ApexWin
         }
     }
 
+    class AuditItem
+    {
+        public string Title;
+        public string Status;
+        public string Detail;
+        public bool IsWarning;
+    }
+
     static class Hw
     {
         public static HardwareInfo Detect()
@@ -428,6 +641,147 @@ namespace ApexWin
             h.ModName = DetectMod();
             h.Ready = true;
             return h;
+        }
+
+        public static List<AuditItem> RunHardwareAudit(HardwareInfo hw)
+        {
+            List<AuditItem> list = new List<AuditItem>();
+
+            // 1. Auditoría de RAM (Velocidad XMP/DOCP y Cantidad de Módulos / Dual Channel)
+            try
+            {
+                int stickCount = 0;
+                uint minClock = 99999;
+                List<string> sticksDesc = new List<string>();
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher("SELECT Capacity, Speed, ConfiguredClockSpeed FROM Win32_PhysicalMemory"))
+                {
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        stickCount++;
+                        ulong cap = Convert.ToUInt64(o["Capacity"]);
+                        uint spd = 0;
+                        try { spd = Convert.ToUInt32(o["ConfiguredClockSpeed"]); } catch { }
+                        if (spd == 0) { try { spd = Convert.ToUInt32(o["Speed"]); } catch { } }
+                        if (spd > 0 && spd < minClock) minClock = spd;
+                        double gb = Math.Round(cap / 1073741824.0, 1);
+                        sticksDesc.Add(gb + " GB @ " + spd + " MHz");
+                    }
+                }
+
+                AuditItem ramCh = new AuditItem();
+                ramCh.Title = "Configuración de Canales de Memoria RAM";
+                if (stickCount == 1)
+                {
+                    ramCh.IsWarning = true;
+                    ramCh.Status = "⚠ SINGLE CHANNEL (1 solo módulo detectado)";
+                    ramCh.Detail = "Tienes instalado 1 único módulo (" + sticksDesc[0] + "). El modo Single Channel reduce hasta un 20-30% los 1% Lows en juegos competitivos como CS2 o Valorant. Si agregas otro módulo idéntico activarás Dual Channel.";
+                }
+                else
+                {
+                    ramCh.IsWarning = false;
+                    ramCh.Status = "✔ MULTI-MÓDULO (" + stickCount + " módulos detectados)";
+                    ramCh.Detail = "Módulos instalados: " + string.Join(" + ", sticksDesc.ToArray()) + ". Asegúrate de que estén colocados en los slots A2 y B2 (slots 2 y 4 desde el CPU) para aprovechar Dual Channel.";
+                }
+                list.Add(ramCh);
+
+                AuditItem ramSpd = new AuditItem();
+                ramSpd.Title = "Velocidad de Reloj de RAM (Perfil XMP / DOCP)";
+                if (minClock == 2133 || minClock == 2400 || minClock == 2666)
+                {
+                    ramSpd.IsWarning = true;
+                    ramSpd.Status = "⚠ POSIBLE XMP / DOCP DESACTIVADO (" + minClock + " MHz)";
+                    ramSpd.Detail = "Tus memorias están corriendo a " + minClock + " MHz (frecuencia base JEDEC). Si tus memorias son de 3000/3200/3600 MHz, entra a la BIOS y activa el perfil XMP / D.O.C.P. (y fija el FCLK a la mitad en procesadores Ryzen).";
+                }
+                else
+                {
+                    ramSpd.IsWarning = false;
+                    ramSpd.Status = "✔ FRECUENCIA ACTIVA (" + (minClock < 99999 ? minClock + " MHz" : "OK") + ")";
+                    ramSpd.Detail = "Las memorias están operando por encima de la velocidad base JEDEC. En procesadores Ryzen 3000/5000 verifica que el FCLK (Infinity Fabric) esté a la mitad exacta (" + (minClock / 2) + " MHz).";
+                }
+                list.Add(ramSpd);
+            }
+            catch { }
+
+            // 2. Auditoría de Tasa de Refresco del Monitor (Hz)
+            try
+            {
+                Native.DEVMODE dm = new Native.DEVMODE();
+                dm.dmSize = (short)Marshal.SizeOf(typeof(Native.DEVMODE));
+                int hz = 60;
+                int w = 0, h = 0;
+                if (Native.EnumDisplaySettings(null, -1, ref dm))
+                {
+                    hz = dm.dmDisplayFrequency;
+                    w = dm.dmPelsWidth;
+                    h = dm.dmPelsHeight;
+                }
+                AuditItem mon = new AuditItem();
+                mon.Title = "Tasa de Refresco del Monitor Principal (" + w + "x" + h + ")";
+                if (hz <= 60)
+                {
+                    mon.IsWarning = true;
+                    mon.Status = "⚠ MONITOR CONFIGURADO A " + hz + " Hz";
+                    mon.Detail = "Windows está enviando señal a " + hz + " Hz. Si tu monitor es de 120Hz, 144Hz, 165Hz o 180Hz+, estás viendo solo 60 cuadros reales por segundo. Ve a Configuración > Pantalla > Pantalla avanzada y sube los Hz al máximo.";
+                }
+                else
+                {
+                    mon.IsWarning = false;
+                    mon.Status = "✔ ALTA TASA DE REFRESCO ACTIVA (" + hz + " Hz)";
+                    mon.Detail = "El escritorio y los juegos en modo ventana sin bordes están aprovechando los " + hz + " Hz reales de tu pantalla.";
+                }
+                list.Add(mon);
+            }
+            catch { }
+
+            // 3. Auditoría de Plan de Energía Activo
+            try
+            {
+                int ec;
+                string plan = U.Run("powercfg.exe", "/getactivescheme", 6000, out ec).Trim();
+                AuditItem pwr = new AuditItem();
+                pwr.Title = "Plan de Energía de Windows";
+                bool isSaver = plan.IndexOf("a1841308-3541-4fab-bc81-f71556f20b4a", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               plan.IndexOf("Economizador", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               plan.IndexOf("Power saver", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isSaver)
+                {
+                    pwr.IsWarning = true;
+                    pwr.Status = "⚠ PLAN ECONOMIZADOR ACTIVO (Limita el CPU)";
+                    pwr.Detail = "El plan Economizador recorta la frecuencia máxima del procesador y destruye los FPS. Cámbialo a Equilibrado (en Ryzen) o Alto Rendimiento.";
+                }
+                else
+                {
+                    pwr.IsWarning = false;
+                    pwr.Status = "✔ PLAN DE ENERGÍA ADECUADO";
+                    pwr.Detail = plan.Length > 0 ? plan : "Plan de energía correcto detectado.";
+                }
+                list.Add(pwr);
+            }
+            catch { }
+
+            // 4. Auditoría de Virtualización / VBS (Memory Integrity)
+            try
+            {
+                int hvci = RegTool.ReadDword("HKLM", @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", 0);
+                AuditItem vbs = new AuditItem();
+                vbs.Title = "Aislamiento de Núcleo / Integridad de Memoria (HVCI)";
+                if (hvci == 1)
+                {
+                    vbs.IsWarning = true;
+                    vbs.Status = "⚠ INTEGRIDAD DE MEMORIA (HVCI) ACTIVADA";
+                    vbs.Detail = "La virtualización de seguridad de Windows (HVCI) está activa y puede restar rendimiento en juegos CPU-dependientes. Atención: desactivarla reduce protección del kernel y algunos anticheats pueden requerirla.";
+                }
+                else
+                {
+                    vbs.IsWarning = false;
+                    vbs.Status = "✔ SIN PENALIZACIÓN POR HVCI";
+                    vbs.Detail = "La integridad de memoria basada en hipervisor no está frenando las llamadas al kernel.";
+                }
+                list.Add(vbs);
+            }
+            catch { }
+
+            return list;
         }
 
         static bool DetectNotebook()
@@ -564,11 +918,22 @@ namespace ApexWin
             return Array.IndexOf(Critical, n) >= 0;
         }
 
-        public static bool Match(string procName, string pattern)
+        public static bool MatchName(string procName, string pattern)
         {
             if (pattern.EndsWith("*"))
                 return procName.StartsWith(pattern.TrimEnd('*'), StringComparison.OrdinalIgnoreCase);
             return procName.Equals(pattern, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool MatchProc(Process p, string procName, string pattern)
+        {
+            int at = pattern.IndexOf('@');
+            if (at < 0) return MatchName(procName, pattern);
+            string namePat = pattern.Substring(0, at);
+            string pathSub = pattern.Substring(at + 1);
+            if (!MatchName(procName, namePat)) return false;
+            string exe = ExePath(p);
+            return !string.IsNullOrEmpty(exe) && exe.IndexOf(pathSub, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         public static List<Process> Find(IEnumerable<string> patterns, IEnumerable<string> exclude)
@@ -579,19 +944,25 @@ namespace ApexWin
             List<string> excl = exclude == null ? new List<string>() : new List<string>(exclude);
             foreach (Process p in Process.GetProcesses())
             {
+                bool keepProc = false;
                 try
                 {
                     if (p.Id == me) continue;
                     string n = p.ProcessName;
                     if (IsCritical(n)) continue;
                     bool hit = false, ex = false;
-                    foreach (string pt in pats) if (Match(n, pt)) { hit = true; break; }
+                    foreach (string pt in pats) if (MatchProc(p, n, pt)) { hit = true; break; }
                     if (!hit) continue;
-                    foreach (string pt in excl) if (Match(n, pt)) { ex = true; break; }
+                    foreach (string pt in excl) if (MatchProc(p, n, pt)) { ex = true; break; }
                     if (ex) continue;
                     res.Add(p);
+                    keepProc = true;
                 }
                 catch { }
+                finally
+                {
+                    if (!keepProc) { try { p.Dispose(); } catch { } }
+                }
             }
             return res;
         }
@@ -612,7 +983,7 @@ namespace ApexWin
                 if (!any) break;
                 Thread.Sleep(100);
             }
-            foreach (Process p in list) { try { if (!p.HasExited) p.Kill(); } catch { } }
+            foreach (Process p in list) { try { if (!p.HasExited) p.Kill(); } catch { } finally { try { p.Dispose(); } catch { } } }
             return list.Count;
         }
 
@@ -639,11 +1010,21 @@ namespace ApexWin
             {
                 try
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo(target, args ?? "");
-                    if (target.IndexOf("://", StringComparison.Ordinal) < 0 && File.Exists(target))
-                        psi.WorkingDirectory = Path.GetDirectoryName(target);
-                    psi.UseShellExecute = true;
-                    Process.Start(psi);
+                    // Fallback sin elevar: delegar directamente a explorer.exe (nunca lanzar el juego como Administrador)
+                    if (!U.IsAdmin())
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo(target, args ?? "");
+                        if (target.IndexOf("://", StringComparison.Ordinal) < 0 && File.Exists(target))
+                            psi.WorkingDirectory = Path.GetDirectoryName(target);
+                        psi.UseShellExecute = true;
+                        Process.Start(psi);
+                    }
+                    else
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo("explorer.exe", "\"" + target + "\"");
+                        psi.UseShellExecute = true;
+                        Process.Start(psi);
+                    }
                 }
                 catch { }
             }
@@ -809,7 +1190,7 @@ namespace ApexWin
 
             // --- 6-15: NAVEGADORES WEB (10) ---
             l.Add(new ProcEntry("Google Chrome", new string[] { "chrome" }, false, ""));
-            l.Add(new ProcEntry("Microsoft Edge", new string[] { "msedge", "msedgewebview2" }, false, ""));
+            l.Add(new ProcEntry("Microsoft Edge", new string[] { "msedge" }, false, ""));
             l.Add(new ProcEntry("Brave", new string[] { "brave" }, false, ""));
             l.Add(new ProcEntry("Opera / Opera GX", new string[] { "opera", "opera_crashreporter" }, false, ""));
             l.Add(new ProcEntry("Mozilla Firefox", new string[] { "firefox" }, false, ""));
@@ -822,11 +1203,11 @@ namespace ApexWin
             // --- 16-35: LAUNCHERS, TIENDAS Y PLATAFORMAS DE JUEGOS (20) ---
             l.Add(new ProcEntry("Epic Games Launcher", new string[] { "EpicGamesLauncher", "EpicWebHelper" }, false, "Epic"));
             l.Add(new ProcEntry("Riot Client", new string[] { "RiotClientServices", "RiotClientUx", "RiotClientUxRender", "RiotClientCrashHandler" }, false, "Riot"));
-            l.Add(new ProcEntry("Battle.net", new string[] { "Battle.net", "Agent" }, false, ""));
-            l.Add(new ProcEntry("EA app / Origin", new string[] { "EADesktop", "EALauncher", "Origin", "EABackgroundService" }, false, ""));
-            l.Add(new ProcEntry("Ubisoft Connect", new string[] { "UbisoftConnect", "upc", "UplayWebCore", "UbisoftGameLauncher" }, false, ""));
-            l.Add(new ProcEntry("Rockstar Games Launcher", new string[] { "Launcher", "LauncherPatcher", "SocialClubHelper" }, false, ""));
-            l.Add(new ProcEntry("GOG Galaxy", new string[] { "GalaxyClient", "GalaxyClientService" }, false, ""));
+            l.Add(new ProcEntry("Battle.net", new string[] { "Battle.net", "Agent@Battle.net" }, false, "Battle.net"));
+            l.Add(new ProcEntry("EA app / Origin", new string[] { "EADesktop", "EALauncher", "Origin", "EABackgroundService" }, false, "EA"));
+            l.Add(new ProcEntry("Ubisoft Connect", new string[] { "UbisoftConnect", "upc", "UplayWebCore", "UbisoftGameLauncher" }, false, "Ubisoft"));
+            l.Add(new ProcEntry("Rockstar Games Launcher", new string[] { "LauncherPatcher", "SocialClubHelper", "RockstarService" }, false, ""));
+            l.Add(new ProcEntry("GOG Galaxy", new string[] { "GalaxyClient", "GalaxyClientService" }, false, "GOG"));
             l.Add(new ProcEntry("Amazon Games", new string[] { "Amazon Games", "AmazonGamesServices" }, false, ""));
             l.Add(new ProcEntry("Roblox Player / Studio", new string[] { "RobloxPlayerBeta", "RobloxStudioBeta" }, false, ""));
             l.Add(new ProcEntry("CurseForge", new string[] { "CurseForge" }, false, ""));
@@ -867,7 +1248,7 @@ namespace ApexWin
             l.Add(new ProcEntry("Streamlabs Desktop", new string[] { "Streamlabs OBS" }, false, ""));
             l.Add(new ProcEntry("SteelSeries GG / Sonar / Moments", new string[] { "SteelSeriesGG", "SteelSeriesSonar", "SteelSeriesMoments" }, false, ""));
             l.Add(new ProcEntry("Twitch Studio", new string[] { "TwitchStudio" }, false, ""));
-            l.Add(new ProcEntry("Action! / Bandicam / Fraps", new string[] { "Action", "bdcam", "fraps" }, false, ""));
+            l.Add(new ProcEntry("Action! / Bandicam / Fraps", new string[] { "Action_x64", "Action_x86", "bdcam", "fraps" }, false, ""));
             l.Add(new ProcEntry("Elgato Stream Deck / 4K Capture", new string[] { "StreamDeck", "4KCaptureUtility" }, false, ""));
             l.Add(new ProcEntry("Voicemeeter", new string[] { "voicemeeter*" }, false, ""));
             l.Add(new ProcEntry("Nvidia Broadcast / RTX Voice", new string[] { "NVIDIA Broadcast", "NVIDIA RTX Voice" }, false, ""));
@@ -908,7 +1289,7 @@ namespace ApexWin
             l.Add(new ProcEntry("Microsoft Word / Excel / PowerPoint", new string[] { "WINWORD", "EXCEL", "POWERPNT" }, false, ""));
             l.Add(new ProcEntry("Notion / Obsidian", new string[] { "Notion", "Obsidian" }, false, ""));
             l.Add(new ProcEntry("Visual Studio Code / Visual Studio", new string[] { "Code", "devenv" }, false, ""));
-            l.Add(new ProcEntry("CCleaner / Wise Care / Glary", new string[] { "CCleaner64", "CCleaner", "WiseCare365", "Integrator" }, false, ""));
+            l.Add(new ProcEntry("CCleaner / Wise Care / Glary", new string[] { "CCleaner64", "CCleaner", "WiseCare365", "GlaryUtilities" }, false, ""));
             l.Add(new ProcEntry("Hamachi / Radmin VPN / ZeroTier", new string[] { "hamachi-2-ui", "RvControlSvc", "zerotier*" }, false, ""));
             l.Add(new ProcEntry("ExitLag / NoPing / GearUP", new string[] { "ExitLag", "NoPing", "GearUP*" }, false, ""));
             l.Add(new ProcEntry("Lightshot / ShareX / Greenshot", new string[] { "Lightshot", "ShareX", "Greenshot" }, false, ""));
@@ -1072,6 +1453,10 @@ namespace ApexWin
             try { ScanSteam(all); } catch { }
             try { ScanEpic(all); } catch { }
             try { ScanRiot(all); } catch { }
+            try { ScanEA(all); } catch { }
+            try { ScanUbisoft(all); } catch { }
+            try { ScanBattleNet(all); } catch { }
+            try { ScanGog(all); } catch { }
             try { all.AddRange(LoadCustom()); } catch { }
             all.Sort(delegate(GameInfo a, GameInfo b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
             return all;
@@ -1109,13 +1494,20 @@ namespace ApexWin
                         Match st = Regex.Match(t, "\"StateFlags\"\\s+\"(\\d+)\"");
                         if (!id.Success || !nm.Success) continue;
                         if (st.Success && (int.Parse(st.Groups[1].Value) & 4) != 4) continue;
+                        string appId = id.Groups[1].Value;
                         string name = nm.Groups[1].Value;
-                        if (name.StartsWith("Steamworks", StringComparison.OrdinalIgnoreCase) ||
+                        if (appId == "431960" || appId == "993090" || appId == "250820" || appId == "228980" ||
+                            appId == "431730" || appId == "365670" || appId == "223850" ||
+                            name.StartsWith("Steamworks", StringComparison.OrdinalIgnoreCase) ||
                             name.StartsWith("Steam Linux Runtime", StringComparison.OrdinalIgnoreCase) ||
-                            name.StartsWith("Proton", StringComparison.OrdinalIgnoreCase)) continue;
+                            name.StartsWith("Proton", StringComparison.OrdinalIgnoreCase) ||
+                            name.StartsWith("SteamVR", StringComparison.OrdinalIgnoreCase) ||
+                            name.StartsWith("Source SDK", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("Wallpaper Engine", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("Lossless Scaling", StringComparison.OrdinalIgnoreCase)) continue;
                         GameInfo g = new GameInfo();
                         g.Name = name; g.Launcher = "Steam";
-                        g.Target = "steam://rungameid/" + id.Groups[1].Value;
+                        g.Target = "steam://rungameid/" + appId;
                         all.Add(g);
                     }
                     catch { }
@@ -1181,6 +1573,209 @@ namespace ApexWin
             }
         }
 
+        static bool HasGame(List<GameInfo> all, string name, string launcher)
+        {
+            foreach (GameInfo g in all)
+                if (g.Launcher == launcher && g.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        static string FindEaExe(string dir)
+        {
+            string xml = Path.Combine(dir, @"__Installer\installerdata.xml");
+            if (File.Exists(xml))
+            {
+                try
+                {
+                    string txt = File.ReadAllText(xml, Encoding.UTF8);
+                    Match m = Regex.Match(txt, @"<filePath>\s*(?:\[Install Dir\]|\\)?([^<]+\.exe)\s*</filePath>", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                    {
+                        string rel = m.Groups[1].Value.Trim().TrimStart('\\', '/');
+                        string p = Path.Combine(dir, rel);
+                        if (File.Exists(p)) return p;
+                    }
+                }
+                catch { }
+            }
+            try
+            {
+                string best = null;
+                long bestSize = -1;
+                foreach (string f in Directory.GetFiles(dir, "*.exe", SearchOption.TopDirectoryOnly))
+                {
+                    string fn = Path.GetFileName(f).ToLowerInvariant();
+                    if (fn.Contains("cleanup") || fn.Contains("touchup") || fn.Contains("unins") ||
+                        fn.Contains("activation") || fn.Contains("vcredist") || fn.Contains("dxsetup") || fn.Contains("crash")) continue;
+                    long sz = new FileInfo(f).Length;
+                    if (sz > bestSize) { bestSize = sz; best = f; }
+                }
+                return best;
+            }
+            catch { return null; }
+        }
+
+        static void ScanEA(List<GameInfo> all)
+        {
+            string[] roots = { @"SOFTWARE\EA Games", @"SOFTWARE\WOW6432Node\EA Games", @"SOFTWARE\Origin Games", @"SOFTWARE\WOW6432Node\Origin Games" };
+            using (RegistryKey b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            {
+                foreach (string r in roots)
+                {
+                    using (RegistryKey k = b.OpenSubKey(r))
+                    {
+                        if (k == null) continue;
+                        foreach (string sub in k.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey gk = k.OpenSubKey(sub))
+                                {
+                                    if (gk == null) continue;
+                                    string dir = Convert.ToString(gk.GetValue("Install Dir") ?? gk.GetValue("InstallDir") ?? "").Trim();
+                                    if (dir.Length == 0 || !Directory.Exists(dir)) continue;
+                                    string name = Convert.ToString(gk.GetValue("DisplayName") ?? sub).Trim();
+                                    if (name.Length == 0 || HasGame(all, name, "EA")) continue;
+                                    string exe = FindEaExe(dir);
+                                    if (string.IsNullOrEmpty(exe)) continue;
+                                    GameInfo g = new GameInfo();
+                                    g.Name = name; g.Launcher = "EA"; g.Target = exe;
+                                    all.Add(g);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+        }
+
+        static void ScanUbisoft(List<GameInfo> all)
+        {
+            using (RegistryKey b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey k = b.OpenSubKey(@"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs"))
+            {
+                if (k == null) return;
+                foreach (string id in k.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using (RegistryKey gk = k.OpenSubKey(id))
+                        {
+                            if (gk == null) continue;
+                            string dir = Convert.ToString(gk.GetValue("InstallDir") ?? "").Trim();
+                            if (dir.Length == 0 || !Directory.Exists(dir)) continue;
+                            string name = "";
+                            using (RegistryKey uk = b.OpenSubKey(@"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Uplay Install " + id))
+                            {
+                                if (uk != null) name = Convert.ToString(uk.GetValue("DisplayName") ?? "").Trim();
+                            }
+                            if (name.Length == 0) name = Path.GetFileName(dir.TrimEnd('\\', '/'));
+                            if (name.Length == 0 || HasGame(all, name, "Ubisoft")) continue;
+                            GameInfo g = new GameInfo();
+                            g.Name = name; g.Launcher = "Ubisoft";
+                            g.Target = "uplay://launch/" + id + "/0";
+                            all.Add(g);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        static void ScanBattleNet(List<GameInfo> all)
+        {
+            string[,] bnetCodes = {
+                { "Overwatch", "Pro" }, { "Diablo IV", "Fen" }, { "Diablo III", "D3" },
+                { "Diablo II: Resurrected", "OSI" }, { "World of Warcraft", "WoW" },
+                { "Hearthstone", "WTCG" }, { "StarCraft II", "S2" }, { "StarCraft", "S1" },
+                { "Heroes of the Storm", "Hero" }, { "Warcraft III", "W3" }, { "Call of Duty", "AUKS" }
+            };
+            string[] uninst = { @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" };
+            using (RegistryKey b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            {
+                foreach (string u in uninst)
+                {
+                    using (RegistryKey k = b.OpenSubKey(u))
+                    {
+                        if (k == null) continue;
+                        foreach (string sub in k.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey gk = k.OpenSubKey(sub))
+                                {
+                                    if (gk == null) continue;
+                                    string pub = Convert.ToString(gk.GetValue("Publisher") ?? "").Trim();
+                                    string name = Convert.ToString(gk.GetValue("DisplayName") ?? "").Trim();
+                                    string loc = Convert.ToString(gk.GetValue("InstallLocation") ?? "").Trim();
+                                    if (name.Length == 0 || name.Equals("Battle.net", StringComparison.OrdinalIgnoreCase)) continue;
+                                    if (pub.IndexOf("Blizzard", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                        Convert.ToString(gk.GetValue("UninstallString") ?? "").IndexOf("Battle.net", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                    if (loc.Length == 0 || !Directory.Exists(loc) || HasGame(all, name, "Battle.net")) continue;
+
+                                    string target = null;
+                                    for (int i = 0; i < bnetCodes.GetLength(0); i++)
+                                    {
+                                        if (name.IndexOf(bnetCodes[i, 0], StringComparison.OrdinalIgnoreCase) >= 0)
+                                        {
+                                            target = "battlenet://" + bnetCodes[i, 1];
+                                            break;
+                                        }
+                                    }
+                                    if (target == null)
+                                    {
+                                        string icon = Convert.ToString(gk.GetValue("DisplayIcon") ?? "").Trim().Trim('"');
+                                        int comma = icon.IndexOf(',');
+                                        if (comma > 0) icon = icon.Substring(0, comma);
+                                        if (File.Exists(icon) && icon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) target = icon;
+                                    }
+                                    if (string.IsNullOrEmpty(target)) continue;
+                                    GameInfo g = new GameInfo();
+                                    g.Name = name; g.Launcher = "Battle.net"; g.Target = target;
+                                    all.Add(g);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+        }
+
+        static void ScanGog(List<GameInfo> all)
+        {
+            string[] roots = { @"SOFTWARE\WOW6432Node\GOG.com\Games", @"SOFTWARE\GOG.com\Games" };
+            using (RegistryKey b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            {
+                foreach (string r in roots)
+                {
+                    using (RegistryKey k = b.OpenSubKey(r))
+                    {
+                        if (k == null) continue;
+                        foreach (string id in k.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey gk = k.OpenSubKey(id))
+                                {
+                                    if (gk == null) continue;
+                                    string name = Convert.ToString(gk.GetValue("gameName") ?? "").Trim();
+                                    string exe = Convert.ToString(gk.GetValue("exe") ?? "").Trim();
+                                    if (name.Length == 0 || exe.Length == 0 || !File.Exists(exe) || HasGame(all, name, "GOG")) continue;
+                                    GameInfo g = new GameInfo();
+                                    g.Name = name; g.Launcher = "GOG"; g.Target = exe;
+                                    g.Args = Convert.ToString(gk.GetValue("launchParam") ?? "").Trim();
+                                    all.Add(g);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+        }
+
         public static string CreateDesktopShortcut(GameInfo g)
         {
             Directory.CreateDirectory(Journal.Dir);
@@ -1215,8 +1810,19 @@ namespace ApexWin
             "FortniteClient-Win64-Shipping", "cod", "ModernWarfare", "r5apex",
             "GTA5", "RDR2", "RocketLeague", "Overwatch", "RainbowSix", "RainbowSix_Vulkan",
             "PUBG-Win64-Shipping", "TslGame", "RustClient", "DayZ_x64", "EscapeFromTarkov",
-            "dota2", "eldenring", "Cyberpunk2077", "witcher3", "javaw", "Minecraft.Windows",
-            "FC24", "FC25", "FIFA23", "eafc24", "hl2", "left4dead2", "terraria", "Brawlhalla"
+            "dota2", "eldenring", "Cyberpunk2077", "witcher3", "Minecraft.Windows",
+            "FC24", "FC25", "FC26", "FIFA23", "eafc24", "hl2", "left4dead2", "terraria", "Brawlhalla"
+        };
+
+        static readonly string[,] GameProcMap = {
+            { "Counter-Strike", "cs2" }, { "CS2", "cs2" }, { "VALORANT", "VALORANT-Win64-Shipping" },
+            { "League of Legends", "League of Legends" }, { "Fortnite", "FortniteClient-Win64-Shipping" },
+            { "Apex Legends", "r5apex" }, { "Grand Theft Auto V", "GTA5" }, { "Red Dead Redemption 2", "RDR2" },
+            { "Rocket League", "RocketLeague" }, { "Overwatch", "Overwatch" }, { "Rainbow Six", "RainbowSix" },
+            { "PUBG", "TslGame" }, { "Rust", "RustClient" }, { "Dota 2", "dota2" },
+            { "ELDEN RING", "eldenring" }, { "Cyberpunk 2077", "Cyberpunk2077" },
+            { "FC 24", "FC24" }, { "FC 25", "FC25" }, { "FC 26", "FC26" }, { "FC™ 26", "FC26" },
+            { "Minecraft", "javaw" }, { "Left 4 Dead 2", "left4dead2" }, { "Terraria", "terraria" }
         };
 
         public static void Run(GameInfo g, List<ProcEntry> entries, Action<string> log)
@@ -1243,22 +1849,34 @@ namespace ApexWin
                 string targetExe = Path.GetFileNameWithoutExtension(g.Target);
                 if (!string.IsNullOrEmpty(targetExe)) keep.Add(targetExe);
             }
-            if (g.Name.IndexOf("Counter-Strike", StringComparison.OrdinalIgnoreCase) >= 0 || g.Name.Equals("CS2", StringComparison.OrdinalIgnoreCase))
-                keep.Add("cs2");
-            if (g.Name.IndexOf("VALORANT", StringComparison.OrdinalIgnoreCase) >= 0)
-                keep.Add("VALORANT-Win64-Shipping");
-            if (g.Name.IndexOf("League of Legends", StringComparison.OrdinalIgnoreCase) >= 0)
-                keep.Add("League of Legends");
+            for (int i = 0; i < GameProcMap.GetLength(0); i++)
+            {
+                if (g.Name.IndexOf(GameProcMap[i, 0], StringComparison.OrdinalIgnoreCase) >= 0)
+                    keep.Add(GameProcMap[i, 1]);
+            }
 
             List<Process> procs = Procs.Find(kill, keep);
             log("Cerrando " + procs.Count + " proceso(s) / juegos en segundo plano...");
             Procs.CloseAll(procs, 1500);
 
+            // Si Wallpaper Engine está en la Lista Blanca y sigue abierto, pausarlo para 0% uso de GPU
+            List<Process> wpe = Procs.Find(new string[] { "wallpaper64", "wallpaper32" }, null);
+            if (wpe.Count > 0)
+            {
+                string wpExe = Procs.ExePath(wpe[0]);
+                foreach (Process p in wpe) { try { p.Dispose(); } catch { } }
+                if (!string.IsNullOrEmpty(wpExe) && File.Exists(wpExe))
+                {
+                    U.RunOk(wpExe, "-control pause", 5000);
+                    log("Wallpaper Engine pausado (-control pause). Al terminar de jugar, reanudalo desde su ícono en la bandeja.");
+                }
+            }
+
             long f = Cleaner.CleanDir(Cleaner.TempDir, 0, "*", true, false);
             log("%TEMP% vaciado: " + U.Fmt(f) + " liberados (archivos en uso ignorados)");
 
             log(Mem.Describe() + "   [antes]");
-            log(Mem.PurgeStandby() ? "Standby List purgada" : "No se pudo purgar la Standby List");
+            log(Mem.PurgeStandby() ? "Standby List purgada" : (U.IsAdmin() ? "No se pudo purgar la Standby List" : "Standby List omitida (requiere Administrador)"));
             log(Mem.Describe() + "   [después]");
 
             int ec;
@@ -1401,7 +2019,6 @@ namespace ApexWin
                 long s = 0;
                 s += Do(log, "%TEMP%", Cleaner.TempDir, 0, "*", true, false);
                 s += Do(log, @"C:\Windows\Temp", Path.Combine(win, "Temp"), 0, "*", true, false);
-                s += Do(log, "Prefetch (*.pf)", Path.Combine(win, "Prefetch"), 0, "*.pf", false, false);
                 s += Do(log, "CrashDumps", Path.Combine(local, "CrashDumps"), 0, "*", true, false);
                 s += Do(log, "Minidump", Path.Combine(win, "Minidump"), 0, "*", true, false);
                 long md = Cleaner.DeleteFile(Path.Combine(win, "MEMORY.DMP"));
@@ -1420,16 +2037,23 @@ namespace ApexWin
             {
                 log("[3] Limpieza de caché de shaders...");
                 long s = 0;
+                string localLow = Path.Combine(Path.GetDirectoryName(local) ?? local, "LocalLow");
                 s += Do(log, "D3DSCache", Path.Combine(local, "D3DSCache"), 0, "*", true, false);
                 if (hw.HasAmd || !hw.Ready)
                 {
-                    foreach (string d in new string[] { "DxCache", "DxcCache", "GLCache", "VkCache" })
+                    foreach (string d in new string[] { "DxCache", "DxcCache", "GLCache", "OglCache", "VkCache" })
                         s += Do(log, "AMD\\" + d, Path.Combine(local, @"AMD\" + d), 0, "*", true, false);
                 }
                 if (hw.HasNvidia || !hw.Ready)
                 {
                     s += Do(log, @"NVIDIA\DXCache", Path.Combine(local, @"NVIDIA\DXCache"), 0, "*", true, false);
                     s += Do(log, @"NVIDIA\GLCache", Path.Combine(local, @"NVIDIA\GLCache"), 0, "*", true, false);
+                    s += Do(log, @"LocalLow\NVIDIA\DXCache", Path.Combine(localLow, @"NVIDIA\PerDriverVersion\DXCache"), 0, "*", true, false);
+                    s += Do(log, @"LocalLow\NVIDIA\GLCache", Path.Combine(localLow, @"NVIDIA\PerDriverVersion\GLCache"), 0, "*", true, false);
+                }
+                if (!hw.HasAmd && !hw.HasNvidia || hw.Gpu.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    s += Do(log, @"LocalLow\Intel\ShaderCache", Path.Combine(localLow, @"Intel\ShaderCache"), 0, "*", true, false);
                 }
                 log("   GPU detectada: " + hw.Gpu);
                 log("   Subtotal shaders: " + U.Fmt(s));
@@ -1459,7 +2083,7 @@ namespace ApexWin
                 log("   Antes:   " + Mem.Describe());
                 bool ok = Mem.PurgeStandby();
                 Thread.Sleep(400);
-                log("   Después: " + Mem.Describe() + (ok ? "" : "   (la purga falló)"));
+                log("   Después: " + Mem.Describe() + (ok ? "" : (U.IsAdmin() ? "   (la purga falló)" : "   (requiere Administrador)")));
                 long rb = 0;
                 try
                 {
@@ -1480,7 +2104,7 @@ namespace ApexWin
                 U.Run("ipconfig.exe", "/flushdns", 8000, out ec);
                 log("   ipconfig /flushdns: " + (ec == 0 ? "OK" : "omitido (servicio DNS inactivo)"));
                 U.Run("arp.exe", "-d *", 8000, out ec);
-                log("   arp -d *: " + (ec == 0 ? "OK" : "omitido (sin entradas o adaptador sin cambios)"));
+                log("   arp -d *: " + (ec == 0 ? "OK" : (U.IsAdmin() ? "omitido (sin entradas o adaptador sin cambios)" : "omitido (requiere Administrador)")));
                 try
                 {
                     long sum = 0; int okc = 0;
@@ -1520,6 +2144,7 @@ namespace ApexWin
         public int Num;
         public string Title, Tip;
         public Action<Action<string>> Run;
+        public Func<bool> Check;
         public bool BlockModded, BlockNotebook, DefaultOn;
         public CheckBox Box;
     }
@@ -1532,23 +2157,49 @@ namespace ApexWin
         public static List<Tweak> Build()
         {
             List<Tweak> l = new List<Tweak>();
-            l.Add(T(2, "Desactivar Telemetría de Windows y tareas de diagnóstico", "Directivas de telemetría, DiagTrack, CEIP, Compatibility Appraiser...", Telemetry, true, false, true));
-            l.Add(T(3, "Desactivar Xbox Game Bar, Game DVR y capturas en segundo plano", "No afecta a los juegos ni a Xbox/Game Pass.", GameBar, false, false, true));
-            l.Add(T(4, "Desactivar Widgets, Copilot, Bing en Inicio y sugerencias/anuncios", "Directivas de usuario; reversible.", Widgets, false, false, true));
-            l.Add(T(5, "Servicios no esenciales en modo Manual (sin tocar Defender / TPM / VBS / anticheats)", "Solo pasa de Automático a Manual; nunca borra ni deshabilita críticos.", Services, true, false, true));
-            l.Add(T(6, "Efectos visuales para máximo rendimiento (manteniendo fuentes legibles)", "Mantiene el suavizado ClearType y las miniaturas.", Visual, false, false, true));
-            l.Add(T(7, "Modo de Juego nativo + desactivar Network Throttling Index", "AutoGameMode activo y NetworkThrottlingIndex = FFFFFFFF.", GameMode, false, false, true));
-            l.Add(T(8, "(Opcional) Plan de energía Ultimate Performance", "Bloqueado en notebooks y en Windows modificados.", Ultimate, true, true, false));
-            l.Add(T(9, "(Opcional) Desactivar hibernación e Inicio rápido", "Bloqueado en notebooks y en Windows modificados.", Hibernate, true, true, false));
+            l.Add(T(2, "Desactivar Telemetría de Windows y tareas de diagnóstico", "Directivas de telemetría, DiagTrack, CEIP, Compatibility Appraiser...", Telemetry,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", -1) == 0; }, true, false, true));
+            l.Add(T(3, "Desactivar Xbox Game Bar, Game DVR y capturas en segundo plano", "No afecta a los juegos ni a Xbox/Game Pass.", GameBar,
+                delegate { return RegTool.ReadDword(HKCU, @"System\GameConfigStore", "GameDVR_Enabled", 1) == 0 && RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 1) == 0; }, false, false, true));
+            l.Add(T(4, "Desactivar Widgets, Copilot, Bing en Inicio y sugerencias/anuncios", "Directivas de usuario; reversible.", Widgets,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 1) == 0 && RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 1) == 0; }, false, false, true));
+            l.Add(T(5, "Servicios no esenciales en modo Manual (sin tocar Defender / TPM / VBS / anticheats)", "Solo pasa de Automático a Manual; nunca borra ni deshabilita críticos.", Services,
+                CheckServices, true, false, true));
+            l.Add(T(6, "Efectos visuales para máximo rendimiento (manteniendo fuentes legibles)", "Mantiene el suavizado ClearType y las miniaturas.", Visual,
+                delegate { return RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", 0) == 3 && RegTool.ReadDword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1) == 0; }, false, false, true));
+            l.Add(T(7, "Modo de Juego nativo + Network Throttling + Prioridad MMCSS para juegos", "AutoGameMode activo, NetworkThrottlingIndex = FFFFFFFF, SystemResponsiveness = 10 y prioridad High para Games.", GameMode,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", 0) == -1 && RegTool.ReadDword(HKLM, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "GPU Priority", 0) == 8; }, false, false, true));
+            l.Add(T(8, "Desactivar Delivery Optimization P2P (evita subir updates al jugar)", "Directiva DODownloadMode = 0 (descarga solo desde Microsoft, sin P2P).", DeliveryOpt,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", -1) == 0; }, true, false, true));
+            l.Add(T(9, "(Opcional) Desactivar apps en segundo plano (puede afectar notificaciones Store)", "GlobalUserDisabled = 1 y directiva AppPrivacy LetAppsRunInBackground = 2.", BackgroundApps,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 0) == 2; }, true, false, false));
+            l.Add(T(10, "(Opcional) Mouse sin aceleración (precisión 1:1 — requiere cerrar sesión)", "MouseSpeed, MouseThreshold1 y MouseThreshold2 = \"0\" (REG_SZ). Reversible.", MouseNoAccel,
+                delegate { return RegTool.ReadStr(HKCU, @"Control Panel\Mouse", "MouseSpeed", "1") == "0"; }, false, false, false));
+            l.Add(T(11, "(Opcional) Desactivar Power Throttling (solo PC de escritorio)", "Evita que Windows limite la frecuencia de CPU. Bloqueado en notebooks y mods.", PowerThrottling,
+                delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 0) == 1; }, true, true, false));
+            l.Add(T(12, "(Opcional) Plan de energía Ultimate Performance", "Bloqueado en notebooks y en Windows modificados.", Ultimate,
+                delegate { int ec; string cur = U.Run("powercfg.exe", "/getactivescheme", 5000, out ec); return cur.IndexOf("Ultimate", StringComparison.OrdinalIgnoreCase) >= 0 || cur.IndexOf("Máximo", StringComparison.OrdinalIgnoreCase) >= 0; }, true, true, false));
+            l.Add(T(13, "(Opcional) Desactivar hibernación e Inicio rápido", "Bloqueado en notebooks y en Windows modificados.", Hibernate,
+                delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", 1) == 0; }, true, true, false));
+            l.Add(T(14, "(Opcional) Win32PrioritySeparation = 0x26 (prioridad a app en primer plano)", "Ajuste del planificador de CPU para dar prioridad a la ventana activa.", Win32Priority,
+                delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 2) == 0x26; }, true, false, false));
+            l.Add(T(15, "(Opcional) Activar HAGS (HwSchMode = 2 — requiere GPU compatible y reinicio)", "Programación de GPU acelerada por hardware. Conviene probar antes/después en juegos reales.", Hags,
+                delegate { return RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 1) == 2; }, true, false, false));
+            l.Add(T(16, "Desactivar segundo plano en Chrome / Edge / Brave (directivas)", "Evita que Chrome, Edge (incluido Startup Boost) y Brave sigan activos tras cerrarlos. Reversible.", BrowserBackground,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled", -1) == 0 && RegTool.ReadDword(HKLM, @"SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled", -1) == 0; }, false, false, true));
+            l.Add(T(17, "Desactivar aceleración GPU web en Steam (reduce consumo en segundo plano)", "H264HWAccel, GPUAccelWebViewsV3 y SmoothScrollWebViews = 0 en HKCU\\Software\\Valve\\Steam. Reversible.", SteamGpuAccel,
+                delegate { return RegTool.ReadDword(HKCU, @"Software\Valve\Steam", "GPUAccelWebViewsV3", 1) == 0 && RegTool.ReadDword(HKCU, @"Software\Valve\Steam", "H264HWAccel", 1) == 0; }, false, false, true));
+            l.Add(T(18, "(Opcional) Desactivar MPO (Multi-Plane Overlay — Dwm\\OverlayTestMode = 5)", "Puede eliminar parpadeos o micro-tirones al hacer Alt+Tab. Requiere reinicio; reversible.", DisableMpo,
+                delegate { return RegTool.ReadDword(HKLM, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 0) == 5; }, false, false, false));
             return l;
         }
 
-        static Tweak T(int n, string title, string tip, Action<Action<string>> run, bool blockMod, bool blockNb, bool on)
+        static Tweak T(int n, string title, string tip, Action<Action<string>> run, Func<bool> check, bool blockMod, bool blockNb, bool on)
         {
             Tweak t = new Tweak();
-            t.Num = n; t.Title = title; t.Tip = tip; t.Run = run; t.DefaultOn = on;
+            t.Num = n; t.Title = title; t.Tip = tip; t.Run = run; t.Check = check; t.DefaultOn = on;
             t.BlockModded = blockMod;
-            t.BlockNotebook = (n == 8 || n == 9) ? true : blockNb;
+            t.BlockNotebook = blockNb;
             return t;
         }
 
@@ -1616,14 +2267,28 @@ namespace ApexWin
             foreach (string k in cd) RegTool.Dword(HKCU, cdm, k, 0);
         }
 
+        static readonly string[] NonEssentialServices = {
+            "MapsBroker", "lfsvc", "Fax", "RetailDemo", "WMPNetworkSvc", "XblAuthManager", "XblGameSave",
+            "XboxNetApiSvc", "XboxGipSvc", "PhoneSvc", "TrkWks", "WerSvc", "WpcMonSvc", "icssvc", "stisvc",
+            "diagnosticshub.standardcollector.service"
+        };
+
+        static bool CheckServices()
+        {
+            int found = 0;
+            foreach (string name in NonEssentialServices)
+            {
+                string s = Svc.GetStart(name);
+                if (s == null) continue;
+                found++;
+                if (s != "demand" && s != "disabled") return false;
+            }
+            return found > 0;
+        }
+
         static void Services(Action<string> log)
         {
-            string[] list = {
-                "MapsBroker", "lfsvc", "Fax", "RetailDemo", "WMPNetworkSvc", "XblAuthManager", "XblGameSave",
-                "XboxNetApiSvc", "XboxGipSvc", "PhoneSvc", "TrkWks", "WerSvc", "WpcMonSvc", "icssvc", "stisvc",
-                "diagnosticshub.standardcollector.service", "DoSvc"
-            };
-            foreach (string s in list) Svc.Apply(s, "demand", log);
+            foreach (string s in NonEssentialServices) Svc.Apply(s, "demand", log);
         }
 
         static void Visual(Action<string> log)
@@ -1649,7 +2314,77 @@ namespace ApexWin
         {
             RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1);
             RegTool.Dword(HKCU, @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1);
-            RegTool.Dword(HKLM, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", -1);
+            string mm = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+            RegTool.Dword(HKLM, mm, "NetworkThrottlingIndex", -1);
+            RegTool.Dword(HKLM, mm, "SystemResponsiveness", 10);
+            string games = mm + @"\Tasks\Games";
+            RegTool.Dword(HKLM, games, "GPU Priority", 8);
+            RegTool.Dword(HKLM, games, "Priority", 6);
+            RegTool.Str(HKLM, games, "Scheduling Category", "High");
+            log("   Game Mode + MMCSS (Games: GPU=8, Priority=6, High) aplicados");
+        }
+
+        static void DeliveryOpt(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 0);
+            log("   Delivery Optimization P2P desactivado (DODownloadMode = 0)");
+        }
+
+        static void BackgroundApps(Action<string> log)
+        {
+            RegTool.Dword(HKCU, @"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 2);
+            log("   Aplicaciones en segundo plano desactivadas");
+        }
+
+        static void MouseNoAccel(Action<string> log)
+        {
+            string m = @"Control Panel\Mouse";
+            RegTool.Str(HKCU, m, "MouseSpeed", "0");
+            RegTool.Str(HKCU, m, "MouseThreshold1", "0");
+            RegTool.Str(HKCU, m, "MouseThreshold2", "0");
+            log("   Aceleración del mouse desactivada (cierra sesión o reinicia para aplicar)");
+        }
+
+        static void PowerThrottling(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1);
+            log("   Power Throttling desactivado");
+        }
+
+        static void Win32Priority(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26);
+            log("   Win32PrioritySeparation = 0x26 aplicado");
+        }
+
+        static void Hags(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2);
+            log("   HAGS (HwSchMode = 2) configurado. Reinicia el equipo para probarlo.");
+        }
+
+        static void BrowserBackground(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled", 0);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled", 0);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\Microsoft\Edge", "StartupBoostEnabled", 0);
+            RegTool.Dword(HKLM, @"SOFTWARE\Policies\BraveSoftware\Brave", "BackgroundModeEnabled", 0);
+            log("   Políticas de cierre real en segundo plano aplicadas a Chrome / Edge / Brave.");
+        }
+
+        static void SteamGpuAccel(Action<string> log)
+        {
+            RegTool.Dword(HKCU, @"Software\Valve\Steam", "H264HWAccel", 0);
+            RegTool.Dword(HKCU, @"Software\Valve\Steam", "GPUAccelWebViewsV3", 0);
+            RegTool.Dword(HKCU, @"Software\Valve\Steam", "SmoothScrollWebViews", 0);
+            log("   Aceleración GPU web de Steam desactivada (reinicia Steam para aplicar).");
+        }
+
+        static void DisableMpo(Action<string> log)
+        {
+            RegTool.Dword(HKLM, @"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5);
+            log("   MPO (Multi-Plane Overlay) desactivado (OverlayTestMode = 5). Reinicia para aplicar.");
         }
 
         static void Ultimate(Action<string> log)
@@ -1662,16 +2397,20 @@ namespace ApexWin
             Match n = Regex.Match(o, GuidRx);
             if (!n.Success) throw new Exception("Este equipo no permite crear el plan Ultimate Performance.");
             Journal.Append("U\t" + n.Value);
-            U.Run("powercfg.exe", "/setactive " + n.Value, 10000, out ec);
-            log("   Plan Ultimate Performance activado");
+            if (U.RunOk("powercfg.exe", "/setactive " + n.Value, 10000))
+                log("   Plan Ultimate Performance activado");
+            else
+                log("   ERROR: No se pudo activar Ultimate Performance (¿permisos de Administrador?)");
         }
 
         static void Hibernate(Action<string> log)
         {
             int en = RegTool.ReadDword(HKLM, @"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", 1);
             Journal.Append("H\t" + (en != 0 ? "1" : "0"));
-            U.RunOk("powercfg.exe", "/hibernate off", 15000);
-            log("   Hibernación e Inicio rápido desactivados");
+            if (U.RunOk("powercfg.exe", "/hibernate off", 15000))
+                log("   Hibernación e Inicio rápido desactivados");
+            else
+                log("   ERROR: No se pudo desactivar la hibernación (requiere Administrador)");
         }
 
         public static bool CreateRestorePoint(Action<string> log)
@@ -1682,13 +2421,20 @@ namespace ApexWin
             string[] keys = {
                 @"HKLM\SOFTWARE\Policies",
                 @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+                @"HKLM\SOFTWARE\Microsoft\Windows\Dwm",
+                @"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+                @"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl",
+                @"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+                @"HKCU\Software\Valve\Steam",
                 @"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer",
                 @"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
                 @"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
                 @"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+                @"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
                 @"HKCU\Software\Microsoft\GameBar",
                 @"HKCU\System\GameConfigStore",
                 @"HKCU\Control Panel\Desktop",
+                @"HKCU\Control Panel\Mouse",
                 @"HKCU\Software\Policies"
             };
             int i = 0;
@@ -1980,28 +2726,310 @@ namespace ApexWin
         }
     }
 
+    // ========================================================================
+    //  Gestor de programas de inicio (compatible con Task Manager / StartupApproved)
+    // ========================================================================
+    class StartupItem
+    {
+        public string Name;
+        public string Command;
+        public string Scope;        // "HKCU", "HKLM", "HKLM32", "Carpeta Usuario", "Carpeta Común"
+        public string Hive;         // "HKCU" o "HKLM"
+        public string ApprovedKey;
+        public string ValueName;
+        public bool Enabled;
+    }
+
+    static class StartupMgr
+    {
+        const string RunSub = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string Run32Sub = @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+        const string AppRun = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        const string AppRun32 = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+        const string AppFolder = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+
+        public static bool IsProtected(string name)
+        {
+            string n = (name ?? "").ToLowerInvariant();
+            return n.Contains("securityhealth") || n.Contains("windowsdefender") || n.Contains("windefend");
+        }
+
+        static bool ReadApproved(RegistryKey baseKey, string approvedSub, string valName)
+        {
+            try
+            {
+                using (RegistryKey ak = baseKey.OpenSubKey(approvedSub, false))
+                {
+                    if (ak == null) return true;
+                    byte[] data = ak.GetValue(valName) as byte[];
+                    if (data == null || data.Length < 1) return true;
+                    // En StartupApproved: 0x02 / 0x06 = habilitado, 0x03 / 0x07 / impar = deshabilitado
+                    return (data[0] & 1) == 0;
+                }
+            }
+            catch { return true; }
+        }
+
+        static void ScanReg(List<StartupItem> list, string hive, string runSub, string approvedSub, string scope)
+        {
+            try
+            {
+                using (RegistryKey b = RegistryKey.OpenBaseKey(hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser, RegistryView.Registry64))
+                using (RegistryKey rk = b.OpenSubKey(runSub, false))
+                {
+                    if (rk == null) return;
+                    foreach (string name in rk.GetValueNames())
+                    {
+                        if (string.IsNullOrEmpty(name)) continue;
+                        string cmd = Convert.ToString(rk.GetValue(name) ?? "").Trim();
+                        StartupItem it = new StartupItem();
+                        it.Name = name;
+                        it.Command = cmd;
+                        it.Scope = scope;
+                        it.Hive = hive;
+                        it.ApprovedKey = approvedSub;
+                        it.ValueName = name;
+                        it.Enabled = ReadApproved(b, approvedSub, name);
+                        list.Add(it);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static void ScanFolder(List<StartupItem> list, Environment.SpecialFolder folder, string hive, string scope)
+        {
+            try
+            {
+                string dir = Environment.GetFolderPath(folder);
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+                using (RegistryKey b = RegistryKey.OpenBaseKey(hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser, RegistryView.Registry64))
+                {
+                    foreach (string f in Directory.GetFiles(dir))
+                    {
+                        string fn = Path.GetFileName(f);
+                        if (fn.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                        StartupItem it = new StartupItem();
+                        it.Name = Path.GetFileNameWithoutExtension(f);
+                        it.Command = f;
+                        it.Scope = scope;
+                        it.Hive = hive;
+                        it.ApprovedKey = AppFolder;
+                        it.ValueName = fn;
+                        it.Enabled = ReadApproved(b, AppFolder, fn);
+                        list.Add(it);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static List<StartupItem> Scan()
+        {
+            List<StartupItem> list = new List<StartupItem>();
+            ScanReg(list, "HKCU", RunSub, AppRun, "HKCU (Usuario)");
+            ScanReg(list, "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "HKLM (Sistema 64)");
+            ScanReg(list, "HKLM", Run32Sub, AppRun32, "HKLM (Sistema 32)");
+            ScanFolder(list, Environment.SpecialFolder.Startup, "HKCU", "Carpeta Inicio (Usuario)");
+            ScanFolder(list, Environment.SpecialFolder.CommonStartup, "HKLM", "Carpeta Inicio (Común)");
+            list.Sort(delegate(StartupItem a, StartupItem b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
+            return list;
+        }
+
+        public static bool SetEnabled(StartupItem it, bool enable, out string err)
+        {
+            err = "";
+            if (!enable && IsProtected(it.Name))
+            {
+                err = "Elemento protegido del sistema (Windows Security).";
+                return false;
+            }
+            try
+            {
+                byte[] val = new byte[12];
+                if (enable)
+                {
+                    val[0] = 2;
+                }
+                else
+                {
+                    val[0] = 3;
+                    byte[] ft = BitConverter.GetBytes(DateTime.Now.ToFileTime());
+                    Array.Copy(ft, 0, val, 4, 8);
+                }
+                using (RegistryKey b = RegistryKey.OpenBaseKey(it.Hive == "HKLM" ? RegistryHive.LocalMachine : RegistryHive.CurrentUser, RegistryView.Registry64))
+                using (RegistryKey ak = b.CreateSubKey(it.ApprovedKey))
+                {
+                    ak.SetValue(it.ValueName, val, RegistryValueKind.Binary);
+                }
+                it.Enabled = enable;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    class StartupDialog : Form
+    {
+        ListView lv;
+        Button btnEn, btnDis, btnRef, btnClose;
+        Label info;
+        Action<string> logCb;
+
+        public StartupDialog(Action<string> log)
+        {
+            logCb = log;
+            Text = "ApexWin · Gestor de Programas de Inicio";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(860, 500);
+            MinimumSize = new Size(720, 420);
+            BackColor = Ui.Bg; ForeColor = Ui.Txt;
+            Font = new Font("Segoe UI", 9.5f);
+
+            TableLayoutPanel root = Ui.Grid(
+                new RowStyle(SizeType.Absolute, 36),
+                new RowStyle(SizeType.Percent, 100),
+                new RowStyle(SizeType.Absolute, 50)
+            );
+
+            info = Ui.Lbl("Desactivar entradas usa StartupApproved de Windows (compatible con el Administrador de tareas y 100% reversible).", 9.2f, Ui.Muted, false);
+            info.Dock = DockStyle.Fill; info.TextAlign = ContentAlignment.MiddleLeft;
+            root.Controls.Add(info, 0, 0);
+
+            lv = new ListView();
+            lv.Dock = DockStyle.Fill; lv.View = View.Details; lv.FullRowSelect = true; lv.HideSelection = false;
+            lv.MultiSelect = false; lv.BackColor = Ui.Panel; lv.ForeColor = Ui.Txt; lv.BorderStyle = BorderStyle.None;
+            lv.Font = new Font("Segoe UI", 9.5f); lv.OwnerDraw = true;
+            lv.Columns.Add("Programa", 190);
+            lv.Columns.Add("Estado", 95);
+            lv.Columns.Add("Ubicación", 160);
+            lv.Columns.Add("Comando / Ruta", 380);
+            lv.DrawColumnHeader += delegate(object s, DrawListViewColumnHeaderEventArgs e)
+            {
+                using (SolidBrush bg = new SolidBrush(Ui.Card)) e.Graphics.FillRectangle(bg, e.Bounds);
+                using (Pen border = new Pen(Ui.Bg)) e.Graphics.DrawLine(border, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
+                TextRenderer.DrawText(e.Graphics, e.Header.Text, new Font("Segoe UI", 9f, FontStyle.Bold),
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                    Ui.Txt, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            };
+            lv.DrawItem += delegate { };
+            lv.DrawSubItem += delegate(object s, DrawListViewSubItemEventArgs e)
+            {
+                bool sel = e.Item.Selected;
+                using (SolidBrush bg = new SolidBrush(sel ? Ui.Accent : Ui.Panel)) e.Graphics.FillRectangle(bg, e.Bounds);
+                StartupItem it = e.Item.Tag as StartupItem;
+                Color fg = Ui.Txt;
+                if (sel) fg = Color.White;
+                else if (e.ColumnIndex == 1 && it != null) fg = it.Enabled ? Color.FromArgb(90, 210, 140) : Ui.Warn;
+                else if (e.ColumnIndex >= 2) fg = Ui.Muted;
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lv.Font,
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                    fg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            };
+            lv.SizeChanged += delegate
+            {
+                if (lv.Columns.Count >= 4 && lv.ClientSize.Width > 500)
+                {
+                    int fixedW = lv.Columns[0].Width + lv.Columns[1].Width + lv.Columns[2].Width;
+                    lv.Columns[3].Width = Math.Max(180, lv.ClientSize.Width - fixedW);
+                }
+            };
+            root.Controls.Add(lv, 0, 1);
+
+            FlowLayoutPanel row = Ui.Row();
+            btnEn = Ui.Btn("✔ Activar", Ui.Green, 130);
+            btnDis = Ui.Btn("✖ Desactivar", Ui.Orange, 140);
+            btnRef = Ui.Btn("Actualizar", Ui.Card, 120);
+            btnClose = Ui.Btn("Cerrar", Ui.Card, 110);
+            row.Controls.Add(btnEn); row.Controls.Add(btnDis); row.Controls.Add(btnRef); row.Controls.Add(btnClose);
+            root.Controls.Add(row, 0, 2);
+            Controls.Add(root);
+
+            btnEn.Click += delegate { Toggle(true); };
+            btnDis.Click += delegate { Toggle(false); };
+            btnRef.Click += delegate { Reload(); };
+            btnClose.Click += delegate { Close(); };
+            Reload();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int v = 1;
+                Native.DwmSetWindowAttribute(Handle, 20, ref v, 4);
+                Native.DwmSetWindowAttribute(Handle, 19, ref v, 4);
+            }
+            catch { }
+        }
+
+        void Reload()
+        {
+            lv.Items.Clear();
+            foreach (StartupItem it in StartupMgr.Scan())
+            {
+                ListViewItem lvi = new ListViewItem(new string[] { it.Name, it.Enabled ? "Activo" : "Desactivado", it.Scope, it.Command });
+                lvi.Tag = it;
+                lv.Items.Add(lvi);
+            }
+        }
+
+        void Toggle(bool enable)
+        {
+            if (lv.SelectedItems.Count == 0)
+            {
+                MessageBox.Show(this, "Selecciona una entrada de la lista.", "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            StartupItem it = lv.SelectedItems[0].Tag as StartupItem;
+            if (it == null) return;
+            string err;
+            if (!StartupMgr.SetEnabled(it, enable, out err))
+            {
+                MessageBox.Show(this, "No se pudo modificar «" + it.Name + "»:\n" + err, "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            lv.SelectedItems[0].SubItems[1].Text = it.Enabled ? "Activo" : "Desactivado";
+            lv.Invalidate();
+            if (logCb != null) logCb("Inicio [" + it.Name + "]: " + (enable ? "Activado" : "Desactivado"));
+        }
+    }
+
     class MainForm : Form
     {
         HardwareInfo hw = new HardwareInfo();
         List<ProcEntry> entries = Config.Load();
         List<Tweak> tweaks = BaseOpt.Build();
 
-        Control[] pages = new Control[4];
-        Button[] nav = new Button[4];
+        Control[] pages = new Control[5];
+        Button[] nav = new Button[5];
         Label status, banner, lblRestore, lblReport;
         RichTextBox log1, log2, log3, log4;
+        Button btnUpdate;
+        UpdateInfo updateInfo;
         Button btnRestore, btnApply, btnRevert, btnAll;
-        Button btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd;
-        Button btnDaily, btnMonthly, btnRun;
-        Button btnBenchBefore, btnBenchAfter, btnBenchReset;
+        Button btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDelProc;
+        Button btnDaily, btnMonthly, btnRun, btnTrim, btnStartup;
+        Button btnBenchBefore, btnBenchAfter, btnBenchStop, btnBenchCsv, btnBenchReset;
+        Button btnReAudit;
+        FlowLayoutPanel auditPanel;
         ComboBox cmbBenchSec;
         Label lblBeforeStats, lblAfterStats, lblDiffStats;
         RenderCanvas benchCanvas;
         BenchResult resBefore, resAfter;
+        readonly object benchLock = new object();
         float[] partX, partY, partVx, partVy;
         Color[] partCol;
+        SolidBrush[] partBrushes;
+        Pen[] partPens;
         double liveFps;
         int benchPhase, benchSecLeft;
+        volatile bool benchCancel, benchRunning;
 
         ListView gameList;
         CheckedListBox wl;
@@ -2009,17 +3037,17 @@ namespace ApexWin
         CheckBox[] ph = new CheckBox[6];
         CheckBox chkRelaunch;
         ToolTip tip = new ToolTip();
-        bool busy, restoreOk, warnShown, scanned, loadingList;
+        bool busy, restoreOk, warnShown, scanned, loadingList, audited;
         int current = 0;
 
         public MainForm()
         {
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "ApexWin Optimizer & Launcher";
+            Text = "ApexWin Optimizer & Launcher v" + Updater.CurrentVersion;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(1060, 750);
-            MinimumSize = new Size(940, 670);
+            ClientSize = new Size(1080, 760);
+            MinimumSize = new Size(960, 680);
             BackColor = Ui.Bg; ForeColor = Ui.Txt;
             Font = new Font("Segoe UI", 9.5f);
 
@@ -2033,34 +3061,69 @@ namespace ApexWin
             root.BackColor = Ui.Bg;
 
             TableLayoutPanel head = new TableLayoutPanel();
-            head.Dock = DockStyle.Fill; head.ColumnCount = 2; head.RowCount = 1; head.BackColor = Ui.Bg;
+            head.Dock = DockStyle.Fill; head.ColumnCount = 3; head.RowCount = 1; head.BackColor = Ui.Bg;
             head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
-            Label title = Ui.Lbl("APEXWIN  ·  Optimizer & Launcher", 15f, Ui.Txt, true);
+            head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+            head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 270));
+            Label title = Ui.Lbl("APEXWIN  ·  Optimizer & Launcher  v" + Updater.CurrentVersion, 14.5f, Ui.Txt, true);
+            title.UseMnemonic = false;
             title.Dock = DockStyle.Fill; title.TextAlign = ContentAlignment.MiddleLeft; title.Padding = new Padding(14, 0, 0, 0);
+
+            btnUpdate = Ui.Btn("⬇ Actualizar", Ui.Green, 195);
+            btnUpdate.Height = 32;
+            btnUpdate.Visible = false;
+            btnUpdate.Margin = new Padding(0, 8, 8, 8);
+            btnUpdate.Click += delegate { PerformUpdate(); };
+
             bool admin = U.IsAdmin();
-            Label adm = Ui.Lbl(admin ? "✔ Ejecutando como Administrador" : "✖ SIN permisos de Administrador", 9f, admin ? Color.FromArgb(90, 210, 140) : Color.FromArgb(240, 90, 90), true);
-            adm.Dock = DockStyle.Fill; adm.TextAlign = ContentAlignment.MiddleRight; adm.Padding = new Padding(0, 0, 14, 0);
             head.Controls.Add(title, 0, 0);
-            head.Controls.Add(adm, 1, 0);
+            head.Controls.Add(btnUpdate, 1, 0);
+            if (admin)
+            {
+                Label adm = Ui.Lbl("✔ Ejecutando como Administrador", 9f, Color.FromArgb(90, 210, 140), true);
+                adm.Dock = DockStyle.Fill; adm.TextAlign = ContentAlignment.MiddleRight; adm.Padding = new Padding(0, 0, 14, 0);
+                head.Controls.Add(adm, 2, 0);
+            }
+            else
+            {
+                Button btnElev = Ui.Btn("✖ Sin Admin — Reiniciar como Admin", Color.FromArgb(180, 50, 50), 245);
+                btnElev.Height = 30;
+                btnElev.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+                btnElev.Margin = new Padding(0, 9, 14, 0);
+                btnElev.Anchor = AnchorStyles.Right | AnchorStyles.Top;
+                btnElev.Click += delegate
+                {
+                    try
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo(Application.ExecutablePath);
+                        psi.Verb = "runas";
+                        psi.UseShellExecute = true;
+                        Process.Start(psi);
+                        Application.Exit();
+                    }
+                    catch { }
+                };
+                head.Controls.Add(btnElev, 2, 0);
+            }
             root.Controls.Add(head, 0, 0);
 
             TableLayoutPanel navPanel = new TableLayoutPanel();
-            navPanel.Dock = DockStyle.Fill; navPanel.ColumnCount = 4; navPanel.RowCount = 1; navPanel.BackColor = Ui.Bg;
+            navPanel.Dock = DockStyle.Fill; navPanel.ColumnCount = 5; navPanel.RowCount = 1; navPanel.BackColor = Ui.Bg;
             navPanel.Padding = new Padding(14, 0, 14, 4);
-            for (int i = 0; i < 4; i++) navPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            for (int i = 0; i < 5; i++) navPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20f));
             string[] navText = {
-                "1  ·  Optimización Base",
-                "2  ·  Lanzador One-Shot",
-                "3  ·  Mantenimiento",
-                "4  ·  Mini-Test FPS"
+                "1 · Optimización Base",
+                "2 · Lanzador One-Shot",
+                "3 · Mantenimiento",
+                "4 · Mini-Test FPS",
+                "5 · Auditoría HW"
             };
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 5; i++)
             {
                 int idx = i;
                 Button b = new Button();
                 b.Text = navText[i]; b.Dock = DockStyle.Fill; b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderSize = 0;
-                b.ForeColor = Color.White; b.Font = new Font("Segoe UI", 10f, FontStyle.Bold); b.Cursor = Cursors.Hand;
+                b.ForeColor = Color.White; b.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); b.Cursor = Cursors.Hand;
                 b.Margin = new Padding(0, 0, 6, 0); b.UseVisualStyleBackColor = false;
                 b.Click += delegate { ShowPage(idx); };
                 nav[i] = b;
@@ -2070,7 +3133,7 @@ namespace ApexWin
 
             Panel content = new Panel();
             content.Dock = DockStyle.Fill; content.BackColor = Ui.Bg;
-            pages[0] = BuildPage1(); pages[1] = BuildPage2(); pages[2] = BuildPage3(); pages[3] = BuildPage4();
+            pages[0] = BuildPage1(); pages[1] = BuildPage2(); pages[2] = BuildPage3(); pages[3] = BuildPage4(); pages[4] = BuildPage5();
             foreach (Control c in pages) content.Controls.Add(c);
             root.Controls.Add(content, 0, 2);
 
@@ -2086,7 +3149,17 @@ namespace ApexWin
             ShowPage(0);
             RefreshButtons();
 
-            Shown += delegate { StartDetect(); };
+            Shown += delegate { StartDetect(); CheckUpdatesAsync(); };
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                if (benchRunning) { benchCancel = true; return; }
+                if (busy)
+                {
+                    if (MessageBox.Show(this, "Hay una operación en curso. ¿Seguro que quieres cerrar ApexWin ahora?",
+                        "ApexWin", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                        e.Cancel = true;
+                }
+            };
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -2101,16 +3174,69 @@ namespace ApexWin
             catch { }
         }
 
+        void CheckUpdatesAsync()
+        {
+            Thread t = new Thread(delegate()
+            {
+                UpdateInfo inf = Updater.Check();
+                if (inf != null && inf.HasUpdate)
+                {
+                    try
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            updateInfo = inf;
+                            btnUpdate.Text = "⬇ Actualizar a " + inf.LatestTag;
+                            btnUpdate.Visible = true;
+                        });
+                    }
+                    catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void PerformUpdate()
+        {
+            if (updateInfo == null || !updateInfo.HasUpdate || busy) return;
+            if (MessageBox.Show(this, "Se descargará la versión " + updateInfo.LatestTag + " desde GitHub, se verificará su SHA256 y ApexWin se reiniciará automáticamente.\n\n¿Actualizar ahora?",
+                "Actualización disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            btnUpdate.Enabled = false;
+            btnUpdate.Text = "Descargando...";
+            Thread t = new Thread(delegate()
+            {
+                try { Updater.DownloadAndRestart(updateInfo.DownloadUrl, updateInfo.Sha256Url); }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            btnUpdate.Enabled = true;
+                            btnUpdate.Text = "⬇ Actualizar a " + updateInfo.LatestTag;
+                            MessageBox.Show(this, "No se pudo actualizar: " + ex.Message, "Error de actualización", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        });
+                    }
+                    catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
         void ShowPage(int i)
         {
             current = i;
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < 5; k++)
             {
                 pages[k].Visible = (k == i);
                 nav[k].BackColor = (k == i) ? Ui.Accent : Ui.Card;
             }
             if (i == 0) MaybeWarn();
             if (i == 1 && !scanned) StartScan();
+            if (i == 4 && !audited) RunAuditAsync();
         }
 
         void StartDetect()
@@ -2170,9 +3296,22 @@ namespace ApexWin
                 if (IsBlocked(t))
                 {
                     t.Box.Checked = false; t.Box.Enabled = false;
-                    if (!t.Box.Text.EndsWith("[BLOQUEADO]")) t.Box.Text += "   [BLOQUEADO]";
+                    t.Box.Text = t.Num + ".  " + t.Title + "   [BLOQUEADO]";
                     t.Box.ForeColor = Ui.Muted;
                 }
+            }
+            RefreshTweakStates();
+        }
+
+        void RefreshTweakStates()
+        {
+            foreach (Tweak t in tweaks)
+            {
+                if (t.Box == null || IsBlocked(t)) continue;
+                bool applied = false;
+                try { if (t.Check != null) applied = t.Check(); } catch { }
+                t.Box.Text = t.Num + ".  " + t.Title + (applied ? "   [✔ Aplicado]" : "   [Pendiente]");
+                t.Box.ForeColor = applied ? Color.FromArgb(110, 215, 150) : Ui.Txt;
             }
         }
 
@@ -2200,14 +3339,19 @@ namespace ApexWin
             btnShortcut.Enabled = !busy;
             btnPlay.Enabled = !busy;
             btnAdd.Enabled = !busy;
+            if (btnDelProc != null) btnDelProc.Enabled = !busy;
             btnDaily.Enabled = !busy;
             btnMonthly.Enabled = !busy;
             btnRun.Enabled = !busy;
+            if (btnTrim != null) btnTrim.Enabled = !busy;
+            if (btnStartup != null) btnStartup.Enabled = !busy;
             if (btnBenchBefore != null) btnBenchBefore.Enabled = !busy;
             if (btnBenchAfter != null) btnBenchAfter.Enabled = !busy;
+            if (btnBenchStop != null) btnBenchStop.Enabled = benchRunning;
+            if (btnBenchCsv != null) btnBenchCsv.Enabled = !busy && (resBefore != null || resAfter != null);
             if (btnBenchReset != null) btnBenchReset.Enabled = !busy;
             if (cmbBenchSec != null) cmbBenchSec.Enabled = !busy;
-            foreach (Button b in new Button[] { btnRestore, btnApply, btnRevert, btnAll, btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDaily, btnMonthly, btnRun, btnBenchBefore, btnBenchAfter, btnBenchReset })
+            foreach (Button b in new Button[] { btnRestore, btnApply, btnRevert, btnAll, btnScan, btnBrowseGame, btnDelGame, btnShortcut, btnPlay, btnAdd, btnDelProc, btnDaily, btnMonthly, btnRun, btnTrim, btnStartup, btnBenchBefore, btnBenchAfter, btnBenchStop, btnBenchCsv, btnBenchReset })
                 if (b != null) b.Cursor = b.Enabled ? Cursors.Hand : Cursors.Default;
         }
 
@@ -2241,8 +3385,8 @@ namespace ApexWin
         // ------------------------------------------------------------------
         Control BuildPage1()
         {
-            TableLayoutPanel g = Ui.Grid(new RowStyle(SizeType.Absolute, 60), new RowStyle(SizeType.Percent, 100),
-                                         new RowStyle(SizeType.Absolute, 52), new RowStyle(SizeType.Absolute, 170));
+            TableLayoutPanel g = Ui.Grid(new RowStyle(SizeType.Absolute, 54), new RowStyle(SizeType.Percent, 100),
+                                         new RowStyle(SizeType.Absolute, 50), new RowStyle(SizeType.Absolute, 135));
             banner = new Label();
             banner.Dock = DockStyle.Fill; banner.BackColor = Ui.Card; banner.ForeColor = Ui.Muted;
             banner.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); banner.Padding = new Padding(12, 6, 12, 6);
@@ -2261,6 +3405,7 @@ namespace ApexWin
             foreach (Tweak t in tweaks)
             {
                 CheckBox c = Ui.Chk(t.Num + ".  " + t.Title, t.DefaultOn);
+                c.Margin = new Padding(6, 4, 6, 4);
                 tip.SetToolTip(c, t.Tip);
                 t.Box = c;
                 list.Controls.Add(c);
@@ -2293,7 +3438,7 @@ namespace ApexWin
             {
                 if (MessageBox.Show(this, "Se revertirán TODOS los cambios hechos por ApexWin (registro, servicios, tareas, energía).\n\n¿Continuar?",
                     "Revertir cambios", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                RunAsync(log1, delegate(Action<string> log) { BaseOpt.RevertAll(log); }, null);
+                RunAsync(log1, delegate(Action<string> log) { BaseOpt.RevertAll(log); }, delegate { RefreshTweakStates(); });
             };
             btnAll.Click += delegate
             {
@@ -2326,7 +3471,7 @@ namespace ApexWin
                     catch (Exception ex) { log("   ERROR: " + ex.Message); }
                 }
                 log("Listo. Reinicia el equipo para aplicar todos los cambios.");
-            }, null);
+            }, delegate { RefreshTweakStates(); });
         }
 
         // ------------------------------------------------------------------
@@ -2349,8 +3494,36 @@ namespace ApexWin
             gameList.Dock = DockStyle.Fill; gameList.View = View.Details; gameList.FullRowSelect = true; gameList.HideSelection = false;
             gameList.MultiSelect = false; gameList.BackColor = Ui.Panel; gameList.ForeColor = Ui.Txt; gameList.BorderStyle = BorderStyle.None;
             gameList.Font = new Font("Segoe UI", 10f); gameList.Margin = new Padding(0, 0, 8, 0);
-            gameList.Columns.Add("Juego", 330);
-            gameList.Columns.Add("Origen", 90);
+            gameList.OwnerDraw = true;
+            gameList.Columns.Add("Juego", 360);
+            gameList.Columns.Add("Origen", 100);
+            gameList.DrawColumnHeader += delegate(object s, DrawListViewColumnHeaderEventArgs e)
+            {
+                using (SolidBrush bg = new SolidBrush(Ui.Card)) e.Graphics.FillRectangle(bg, e.Bounds);
+                using (Pen border = new Pen(Ui.Bg)) e.Graphics.DrawLine(border, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
+                TextRenderer.DrawText(e.Graphics, e.Header.Text, new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                    Ui.Txt, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            };
+            gameList.DrawItem += delegate(object s, DrawListViewItemEventArgs e) { };
+            gameList.DrawSubItem += delegate(object s, DrawListViewSubItemEventArgs e)
+            {
+                bool sel = e.Item.Selected;
+                using (SolidBrush bg = new SolidBrush(sel ? Ui.Accent : Ui.Panel)) e.Graphics.FillRectangle(bg, e.Bounds);
+                Color fg = sel ? Color.White : (e.ColumnIndex == 1 ? Ui.Muted : Ui.Txt);
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, gameList.Font,
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+                    fg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            };
+            gameList.SizeChanged += delegate
+            {
+                if (gameList.Columns.Count >= 2 && gameList.ClientSize.Width > 180)
+                {
+                    int wOrig = 100;
+                    gameList.Columns[1].Width = wOrig;
+                    gameList.Columns[0].Width = Math.Max(150, gameList.ClientSize.Width - wOrig);
+                }
+            };
             center.Controls.Add(gameList, 0, 0);
 
             TableLayoutPanel right = new TableLayoutPanel();
@@ -2377,16 +3550,20 @@ namespace ApexWin
             right.Controls.Add(wl, 0, 1);
 
             TableLayoutPanel add = new TableLayoutPanel();
-            add.Dock = DockStyle.Fill; add.ColumnCount = 2; add.RowCount = 1; add.BackColor = Ui.Bg;
+            add.Dock = DockStyle.Fill; add.ColumnCount = 3; add.RowCount = 1; add.BackColor = Ui.Bg;
             add.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            add.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+            add.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+            add.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86));
             txtAdd = new TextBox();
             txtAdd.Dock = DockStyle.Fill; txtAdd.BackColor = Ui.Card; txtAdd.ForeColor = Ui.Txt; txtAdd.BorderStyle = BorderStyle.FixedSingle;
             txtAdd.Font = new Font("Segoe UI", 10f); txtAdd.Margin = new Padding(0, 6, 6, 0);
             tip.SetToolTip(txtAdd, "Nombre del proceso (sin .exe) a cerrar durante el modo limpio");
-            btnAdd = Ui.Btn("+ Añadir", Ui.Card, 100);
-            btnAdd.Margin = new Padding(0, 4, 0, 0);
-            add.Controls.Add(txtAdd, 0, 0); add.Controls.Add(btnAdd, 1, 0);
+            btnAdd = Ui.Btn("+ Añadir", Ui.Card, 90);
+            btnAdd.Margin = new Padding(0, 4, 6, 0);
+            btnDelProc = Ui.Btn("Quitar", Ui.Card, 82);
+            btnDelProc.Margin = new Padding(0, 4, 0, 0);
+            tip.SetToolTip(btnDelProc, "Quita un proceso personalizado seleccionado en la lista");
+            add.Controls.Add(txtAdd, 0, 0); add.Controls.Add(btnAdd, 1, 0); add.Controls.Add(btnDelProc, 2, 0);
             right.Controls.Add(add, 0, 2);
             center.Controls.Add(right, 1, 0);
             g.Controls.Add(center, 0, 1);
@@ -2459,6 +3636,19 @@ namespace ApexWin
                 ReloadWhitelist();
                 txtAdd.Clear();
             };
+            btnDelProc.Click += delegate
+            {
+                ProcEntry sel = wl.SelectedItem as ProcEntry;
+                if (sel == null || !sel.Custom)
+                {
+                    MessageBox.Show(this, "Selecciona un proceso «(personalizado)» de la Lista Blanca para quitarlo.",
+                        "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                entries.Remove(sel);
+                Config.Save(entries);
+                ReloadWhitelist();
+            };
             btnShortcut.Click += delegate
             {
                 GameInfo gi = SelectedGame();
@@ -2510,7 +3700,7 @@ namespace ApexWin
         {
             if (busy) return;
             scanned = true;
-            if (log2 != null) Ui.Append(log2, "Escaneando Steam, Epic Games, Riot Games y juegos manuales...");
+            if (log2 != null) Ui.Append(log2, "Escaneando Steam, Epic, Riot, EA, Ubisoft, Battle.net, GOG y juegos manuales...");
             Thread t = new Thread(delegate()
             {
                 List<GameInfo> found = Games.Scan();
@@ -2550,7 +3740,7 @@ namespace ApexWin
             list.AutoScroll = true; list.BackColor = Ui.Panel; list.Margin = new Padding(0, 8, 0, 0); list.Padding = new Padding(8);
             string[] txt = {
                 "1.  Cerrar procesos que bloquean cachés (Steam con -shutdown, Discord, navegadores, G HUB)",
-                "2.  Limpieza profunda de temporales (Temp, Prefetch, dumps, WER, logs >7 días, SoftwareDistribution\\Download)",
+                "2.  Limpieza profunda de temporales (Temp, dumps, WER, logs >7 días, SoftwareDistribution\\Download)",
                 "3.  Caché de Shaders (D3DSCache, AMD, NVIDIA)  —  solo Limpieza Mensual",
                 "4.  Caché web de Steam y Discord (protege userdata, cfg, autoexec, cookies y sesiones)",
                 "5.  Purga de Standby List de RAM (antes/después) + vaciar Papelera de reciclaje",
@@ -2566,12 +3756,14 @@ namespace ApexWin
             g.Controls.Add(list, 0, 1);
 
             FlowLayoutPanel row = Ui.Row();
-            btnDaily = Ui.Btn("Limpieza Diaria (Rápida)", Ui.Accent, 210);
-            btnMonthly = Ui.Btn("Limpieza Mensual Profunda (Incluye Shaders)", Ui.Orange, 330);
-            btnRun = Ui.Btn("Ejecutar fases marcadas", Ui.Card, 190);
-            lblReport = Ui.Lbl("", 11f, Color.FromArgb(90, 210, 140), true);
-            lblReport.AutoSize = true; lblReport.Margin = new Padding(10, 8, 0, 0);
-            row.Controls.Add(btnDaily); row.Controls.Add(btnMonthly); row.Controls.Add(btnRun); row.Controls.Add(lblReport);
+            btnDaily = Ui.Btn("Limpieza Diaria", Ui.Accent, 142);
+            btnMonthly = Ui.Btn("Limpieza Mensual (+Shaders)", Ui.Orange, 215);
+            btnRun = Ui.Btn("Ejecutar marcadas", Ui.Card, 145);
+            btnTrim = Ui.Btn("Chequear TRIM SSD", Ui.Card, 148);
+            btnStartup = Ui.Btn("Programas de Inicio", Ui.Card, 155);
+            lblReport = Ui.Lbl("", 10f, Color.FromArgb(90, 210, 140), true);
+            lblReport.AutoSize = true; lblReport.Margin = new Padding(6, 9, 0, 0);
+            row.Controls.Add(btnDaily); row.Controls.Add(btnMonthly); row.Controls.Add(btnRun); row.Controls.Add(btnTrim); row.Controls.Add(btnStartup); row.Controls.Add(lblReport);
             g.Controls.Add(row, 0, 2);
 
             log3 = Ui.LogBox();
@@ -2590,6 +3782,35 @@ namespace ApexWin
                 RunMaint();
             };
             btnRun.Click += delegate { RunMaint(); };
+            btnTrim.Click += delegate
+            {
+                RunAsync(log3, delegate(Action<string> log)
+                {
+                    log("Consultando estado de TRIM del SSD (solo lectura)...");
+                    int ec;
+                    string outp = U.Run("fsutil.exe", "behavior query DisableDeleteNotify", 8000, out ec);
+                    if (ec != 0)
+                    {
+                        log("No se pudo consultar fsutil" + (U.IsAdmin() ? "." : " (requiere Administrador)."));
+                        return;
+                    }
+                    foreach (string line in outp.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string t = line.Trim();
+                        if (t.IndexOf("= 0", StringComparison.Ordinal) >= 0)
+                            log("   ✔ " + t + "  -> TRIM ACTIVO (óptimo para SSD)");
+                        else if (t.IndexOf("= 1", StringComparison.Ordinal) >= 0)
+                            log("   ⚠ " + t + "  -> TRIM DESACTIVADO (puedes activarlo con: fsutil behavior set DisableDeleteNotify 0)");
+                        else
+                            log("   " + t);
+                    }
+                }, null);
+            };
+            btnStartup.Click += delegate
+            {
+                using (StartupDialog dlg = new StartupDialog(delegate(string s) { Ui.Append(log3, s); }))
+                    dlg.ShowDialog(this);
+            };
             return g;
         }
 
@@ -2684,7 +3905,7 @@ namespace ApexWin
             cmbBenchSec.ForeColor = Ui.Txt;
             cmbBenchSec.FlatStyle = FlatStyle.Flat;
             cmbBenchSec.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            cmbBenchSec.Width = 135;
+            cmbBenchSec.Width = 185;
             cmbBenchSec.Margin = new Padding(0, 6, 12, 0);
             cmbBenchSec.Items.AddRange(new object[] {
                 "15 segundos (Rec.)",
@@ -2694,14 +3915,18 @@ namespace ApexWin
             });
             cmbBenchSec.SelectedIndex = 0;
 
-            btnBenchBefore = Ui.Btn("▶  Test ANTES (Guardar)", Ui.Accent, 210);
-            btnBenchAfter  = Ui.Btn("▶  Test DESPUÉS (Comparar)", Ui.Green, 230);
-            btnBenchReset  = Ui.Btn("Borrar historial", Ui.Card, 145);
+            btnBenchBefore = Ui.Btn("▶  Test ANTES", Ui.Accent, 138);
+            btnBenchAfter  = Ui.Btn("▶  Test DESPUÉS", Ui.Green, 148);
+            btnBenchStop   = Ui.Btn("■  Detener", Color.FromArgb(180, 50, 50), 102);
+            btnBenchCsv    = Ui.Btn("Exportar CSV", Ui.Card, 120);
+            btnBenchReset  = Ui.Btn("Borrar historial", Ui.Card, 125);
 
             row.Controls.Add(lblDur);
             row.Controls.Add(cmbBenchSec);
             row.Controls.Add(btnBenchBefore);
             row.Controls.Add(btnBenchAfter);
+            row.Controls.Add(btnBenchStop);
+            row.Controls.Add(btnBenchCsv);
             row.Controls.Add(btnBenchReset);
             g.Controls.Add(row, 0, 2);
 
@@ -2710,6 +3935,8 @@ namespace ApexWin
 
             btnBenchBefore.Click += delegate { StartMiniBench(true); };
             btnBenchAfter.Click  += delegate { StartMiniBench(false); };
+            btnBenchStop.Click   += delegate { benchCancel = true; };
+            btnBenchCsv.Click    += delegate { ExportBenchCsv(); };
             btnBenchReset.Click  += delegate
             {
                 BenchResult.ClearSaved();
@@ -2721,10 +3948,42 @@ namespace ApexWin
                 lblDiffStats.Text = "3 · RESULTADO COMPARATIVO\nEjecuta ambos tests para ver el % de mejora en FPS, P1 y RAM.";
                 lblDiffStats.ForeColor = Ui.Txt;
                 benchCanvas.Invalidate();
+                RefreshButtons();
                 Ui.Append(log4, "Historial del Mini-Test eliminado.");
             };
 
             return g;
+        }
+
+        void ExportBenchCsv()
+        {
+            if (resBefore == null && resAfter == null)
+            {
+                MessageBox.Show(this, "Ejecuta al menos un Mini-Test antes de exportar.", "ApexWin", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Title = "Exportar resultados del Mini-Test a CSV";
+                sfd.Filter = "Archivo CSV (*.csv)|*.csv";
+                sfd.FileName = "ApexWin_MiniTest_" + DateTime.Now.ToString("yyyyMMdd_HHmm") + ".csv";
+                if (sfd.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    List<string> lines = new List<string>();
+                    lines.Add("Etiqueta,Fecha,Duracion_s,FPS_Promedio,P1_Low_FPS,Frametime_ms,CPU_Score,Procesos,RAM_Disponible_MB");
+                    BenchResult[] arr = { resBefore, resAfter };
+                    foreach (BenchResult r in arr)
+                    {
+                        if (r == null) continue;
+                        lines.Add(string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3:0.00},{4:0.00},{5:0.00},{6},{7},{8:0.0}",
+                            r.Label, r.Timestamp, r.DurationSec, r.AvgFps, r.P1Fps, r.AvgFrameMs, r.CpuScore, r.ProcCount, r.FreeRamBytes / 1048576.0));
+                    }
+                    File.WriteAllLines(sfd.FileName, lines.ToArray(), Encoding.UTF8);
+                    Ui.Append(log4, "✔ Resultados exportados a: " + sfd.FileName);
+                }
+                catch (Exception ex) { Ui.Append(log4, "ERROR exportando CSV: " + ex.Message); }
+            }
         }
 
         int SelectedBenchSeconds()
@@ -2760,36 +4019,49 @@ namespace ApexWin
             int h = benchCanvas.Height;
             if (w <= 0 || h <= 0) return;
 
-            if (partX != null && benchPhase == 2)
+            lock (benchLock)
             {
-                for (int i = 0; i < partX.Length; i++)
+                if (partX != null && partBrushes != null && benchPhase == 2)
                 {
-                    using (SolidBrush br = new SolidBrush(partCol[i]))
+                    for (int i = 0; i < partX.Length; i++)
                     {
-                        g.FillEllipse(br, partX[i], partY[i], 7, 7);
+                        g.FillEllipse(partBrushes[i], partX[i], partY[i], 7, 7);
+                        if (i > 0 && i % 4 == 0 && partPens != null)
+                            g.DrawLine(partPens[i], partX[i], partY[i], partX[i - 1], partY[i - 1]);
                     }
-                    if (i > 0 && i % 4 == 0)
-                    {
-                        using (Pen pn = new Pen(Color.FromArgb(45, partCol[i]), 1f))
-                            g.DrawLine(pn, partX[i], partY[i], partX[i - 1], partY[i - 1]);
-                    }
+                    using (Font fBig = new Font("Consolas", 13.5f, FontStyle.Bold))
+                    using (SolidBrush brTxt = new SolidBrush(Color.FromArgb(90, 230, 150)))
+                        g.DrawString(string.Format("FPS EN VIVO: {0:0.0} FPS   |   Restante: {1}s", liveFps, benchSecLeft), fBig, brTxt, 14, 14);
+                    return;
                 }
-                using (Font fBig = new Font("Consolas", 13.5f, FontStyle.Bold))
-                using (SolidBrush brTxt = new SolidBrush(Color.FromArgb(90, 230, 150)))
-                    g.DrawString(string.Format("FPS EN VIVO: {0:0.0} FPS   |   Restante: {1}s", liveFps, benchSecLeft), fBig, brTxt, 14, 14);
             }
-            else
+
+            string title = benchPhase == 1
+                ? "MIDIENDO RENDIMIENTO DE CPU MULTI-NÚCLEO..."
+                : "VISOR DE ESTRÉS DE CUADROS (2D / FRAMETIME)\n\nElige duración (6s / 15s / 30s / 60s) y pulsa «Test ANTES» o «Test DESPUÉS»";
+            using (Font f = new Font("Segoe UI", 10.5f, FontStyle.Bold))
+            using (SolidBrush br = new SolidBrush(Ui.Muted))
+            using (StringFormat sf = new StringFormat())
             {
-                string title = benchPhase == 1
-                    ? "MIDIENDO RENDIMIENTO DE CPU MULTI-NÚCLEO..."
-                    : "VISOR DE RENDERIZADO 3D / ESTRÉS DE CUADROS\n\nElige duración (15s / 30s / 60s) y pulsa «Test ANTES» o «Test DESPUÉS»";
-                using (Font f = new Font("Segoe UI", 10.5f, FontStyle.Bold))
-                using (SolidBrush br = new SolidBrush(Ui.Muted))
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(title, f, br, new RectangleF(10, 10, w - 20, h - 20), sf);
+            }
+        }
+
+        void DisposeBenchGdi()
+        {
+            lock (benchLock)
+            {
+                if (partBrushes != null)
                 {
-                    StringFormat sf = new StringFormat();
-                    sf.Alignment = StringAlignment.Center;
-                    sf.LineAlignment = StringAlignment.Center;
-                    g.DrawString(title, f, br, new RectangleF(10, 10, w - 20, h - 20), sf);
+                    foreach (SolidBrush b in partBrushes) if (b != null) b.Dispose();
+                    partBrushes = null;
+                }
+                if (partPens != null)
+                {
+                    foreach (Pen p in partPens) if (p != null) p.Dispose();
+                    partPens = null;
                 }
             }
         }
@@ -2799,154 +4071,183 @@ namespace ApexWin
             if (busy) return;
             string label = isBefore ? "ANTES" : "DESPUÉS";
             int renderSec = SelectedBenchSeconds();
+            benchCancel = false;
+            benchRunning = true;
 
             RunAsync(log4, delegate(Action<string> log)
             {
-                log("Iniciando Mini-Test [" + label + "] (" + renderSec + " segundos de renderizado)...");
-
-                int procCount = Process.GetProcesses().Length;
-                long totRam, availRam, stRam, freeRam;
-                Mem.Get(out totRam, out availRam, out stRam, out freeRam);
-                log("   Procesos activos: " + procCount + "  |  RAM disponible: " + U.Fmt(availRam));
-
-                benchPhase = 1;
-                BeginInvoke((Action)delegate { benchCanvas.Invalidate(); });
-                log("   Ejecutando prueba de estrés de CPU (3.0 s)...");
-                long cpuOps = 0;
-                Stopwatch swCpu = Stopwatch.StartNew();
-                Parallel.For(0, Environment.ProcessorCount, delegate(int core)
+                try
                 {
-                    long localOps = 0;
-                    double acc = 1.0001 + core;
-                    while (swCpu.ElapsedMilliseconds < 3000)
+                    log("Iniciando Mini-Test [" + label + "] (" + renderSec + " segundos de renderizado)...");
+
+                    int procCount = Process.GetProcesses().Length;
+                    long totRam, availRam, stRam, freeRam;
+                    Mem.Get(out totRam, out availRam, out stRam, out freeRam);
+                    log("   Procesos activos: " + procCount + "  |  RAM disponible: " + U.Fmt(availRam));
+
+                    benchPhase = 1;
+                    try { BeginInvoke((Action)delegate { if (!IsDisposed) benchCanvas.Invalidate(); }); } catch { }
+                    log("   Ejecutando prueba de estrés de CPU (3.0 s)...");
+                    long cpuOps = 0;
+                    Stopwatch swCpu = Stopwatch.StartNew();
+                    Parallel.For(0, Environment.ProcessorCount, delegate(int core)
                     {
-                        for (int k = 0; k < 5000; k++)
+                        long localOps = 0;
+                        double acc = 1.0001 + core;
+                        while (swCpu.ElapsedMilliseconds < 3000 && !benchCancel)
                         {
-                            acc = Math.Sqrt(acc * 1.000001 + 0.5);
-                            if (acc > 10000.0) acc = 1.0001;
+                            for (int k = 0; k < 5000; k++)
+                            {
+                                acc = Math.Sqrt(acc * 1.000001 + 0.5);
+                                if (acc > 10000.0) acc = 1.0001;
+                            }
+                            localOps += 5000;
                         }
-                        localOps += 5000;
-                    }
-                    Interlocked.Add(ref cpuOps, localOps);
-                });
-                int cpuScore = (int)(cpuOps / 100000L);
-                log("   Puntaje CPU: " + cpuScore + " pts");
+                        Interlocked.Add(ref cpuOps, localOps);
+                    });
+                    if (benchCancel) { log("Mini-Test cancelado por el usuario."); return; }
 
-                benchPhase = 2;
-                benchSecLeft = renderSec;
-                int count = 650;
-                partX = new float[count];
-                partY = new float[count];
-                partVx = new float[count];
-                partVy = new float[count];
-                partCol = new Color[count];
-                Random rnd = new Random(42);
-                int cw = Math.Max(300, benchCanvas.Width);
-                int ch = Math.Max(200, benchCanvas.Height);
+                    int cpuScore = (int)(cpuOps / 100000L);
+                    log("   Puntaje CPU: " + cpuScore + " pts");
 
-                for (int i = 0; i < count; i++)
-                {
-                    partX[i] = rnd.Next(10, cw - 20);
-                    partY[i] = rnd.Next(10, ch - 20);
-                    partVx[i] = (float)(rnd.NextDouble() * 6.0 - 3.0);
-                    partVy[i] = (float)(rnd.NextDouble() * 6.0 - 3.0);
-                    partCol[i] = Color.FromArgb(200, rnd.Next(60, 255), rnd.Next(120, 255), 255);
-                }
+                    int count = 650;
+                    Random rnd = new Random(42);
+                    int cw = Math.Max(300, benchCanvas.Width);
+                    int ch = Math.Max(200, benchCanvas.Height);
 
-                log("   Ejecutando prueba de renderizado y frametime (" + renderSec + " s)...");
-                long targetMs = renderSec * 1000L;
-                List<double> frameTimesMs = new List<double>(renderSec * 500);
-                Stopwatch swRender = Stopwatch.StartNew();
-                Stopwatch swFrame = Stopwatch.StartNew();
-                long lastUi = 0;
-
-                while (swRender.ElapsedMilliseconds < targetMs)
-                {
-                    swFrame.Restart();
-                    int w = Math.Max(100, benchCanvas.Width);
-                    int h = Math.Max(100, benchCanvas.Height);
-
-                    for (int i = 0; i < count; i++)
+                    lock (benchLock)
                     {
-                        partX[i] += partVx[i];
-                        partY[i] += partVy[i];
-                        if (partX[i] < 4 || partX[i] > w - 12) partVx[i] = -partVx[i];
-                        if (partY[i] < 4 || partY[i] > h - 12) partVy[i] = -partVy[i];
-                    }
-
-                    try
-                    {
-                        Invoke((Action)delegate
+                        partX = new float[count];
+                        partY = new float[count];
+                        partVx = new float[count];
+                        partVy = new float[count];
+                        partCol = new Color[count];
+                        partBrushes = new SolidBrush[count];
+                        partPens = new Pen[count];
+                        for (int i = 0; i < count; i++)
                         {
-                            benchCanvas.Invalidate();
-                            benchCanvas.Update();
-                        });
+                            partX[i] = rnd.Next(10, cw - 20);
+                            partY[i] = rnd.Next(10, ch - 20);
+                            partVx[i] = (float)(rnd.NextDouble() * 6.0 - 3.0);
+                            partVy[i] = (float)(rnd.NextDouble() * 6.0 - 3.0);
+                            partCol[i] = Color.FromArgb(200, rnd.Next(60, 255), rnd.Next(120, 255), 255);
+                            partBrushes[i] = new SolidBrush(partCol[i]);
+                            if (i > 0 && i % 4 == 0) partPens[i] = new Pen(Color.FromArgb(45, partCol[i]), 1f);
+                        }
+                        benchPhase = 2;
+                        benchSecLeft = renderSec;
                     }
-                    catch { break; }
 
-                    double dt = swFrame.Elapsed.TotalMilliseconds;
-                    if (dt < 0.05) dt = 0.05;
-                    frameTimesMs.Add(dt);
+                    log("   Ejecutando prueba de renderizado y frametime (" + renderSec + " s)...");
+                    long targetMs = renderSec * 1000L;
+                    List<double> frameTimesMs = new List<double>(renderSec * 500);
+                    Stopwatch swRender = Stopwatch.StartNew();
+                    Stopwatch swFrame = Stopwatch.StartNew();
+                    long lastUi = 0;
 
-                    if (swRender.ElapsedMilliseconds - lastUi >= 200)
+                    while (swRender.ElapsedMilliseconds < targetMs && !benchCancel)
                     {
-                        liveFps = 1000.0 / dt;
-                        benchSecLeft = Math.Max(0, (int)((targetMs - swRender.ElapsedMilliseconds) / 1000L));
-                        lastUi = swRender.ElapsedMilliseconds;
+                        if (IsDisposed || !IsHandleCreated) break;
+                        swFrame.Restart();
+                        int w = Math.Max(100, benchCanvas.Width);
+                        int h = Math.Max(100, benchCanvas.Height);
+
+                        lock (benchLock)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                partX[i] += partVx[i];
+                                partY[i] += partVy[i];
+                                if (partX[i] < 4 || partX[i] > w - 12) partVx[i] = -partVx[i];
+                                if (partY[i] < 4 || partY[i] > h - 12) partVy[i] = -partVy[i];
+                            }
+                        }
+
+                        try
+                        {
+                            IAsyncResult ar = BeginInvoke((Action)delegate
+                            {
+                                if (!benchCanvas.IsDisposed)
+                                {
+                                    benchCanvas.Invalidate();
+                                    benchCanvas.Update();
+                                }
+                            });
+                            while (!ar.IsCompleted && !benchCancel && !IsDisposed)
+                                ar.AsyncWaitHandle.WaitOne(20);
+                        }
+                        catch { break; }
+
+                        double dt = swFrame.Elapsed.TotalMilliseconds;
+                        if (dt < 0.05) dt = 0.05;
+                        frameTimesMs.Add(dt);
+
+                        if (swRender.ElapsedMilliseconds - lastUi >= 200)
+                        {
+                            liveFps = 1000.0 / dt;
+                            benchSecLeft = Math.Max(0, (int)((targetMs - swRender.ElapsedMilliseconds) / 1000L));
+                            lastUi = swRender.ElapsedMilliseconds;
+                        }
                     }
-                }
 
-                benchPhase = 0;
-                BeginInvoke((Action)delegate { benchCanvas.Invalidate(); });
+                    if (benchCancel) { log("Mini-Test cancelado por el usuario."); return; }
 
-                double avgMs = 0;
-                foreach (double d in frameTimesMs) avgMs += d;
-                avgMs = frameTimesMs.Count > 0 ? (avgMs / frameTimesMs.Count) : 16.6;
-                double avgFps = 1000.0 / avgMs;
+                    double avgMs = 0;
+                    foreach (double d in frameTimesMs) avgMs += d;
+                    avgMs = frameTimesMs.Count > 0 ? (avgMs / frameTimesMs.Count) : 16.6;
+                    double avgFps = 1000.0 / avgMs;
 
-                frameTimesMs.Sort();
-                int p1Idx = Math.Max(0, (int)(frameTimesMs.Count * 0.99) - 1);
-                double p1Ms = frameTimesMs.Count > 0 ? frameTimesMs[p1Idx] : avgMs;
-                double p1Fps = 1000.0 / p1Ms;
+                    frameTimesMs.Sort();
+                    int p1Idx = Math.Max(0, (int)(frameTimesMs.Count * 0.99) - 1);
+                    double p1Ms = frameTimesMs.Count > 0 ? frameTimesMs[p1Idx] : avgMs;
+                    double p1Fps = 1000.0 / p1Ms;
 
-                BenchResult res = new BenchResult();
-                res.Label = label;
-                res.Timestamp = DateTime.Now.ToString("dd/MM HH:mm");
-                res.DurationSec = renderSec;
-                res.AvgFps = avgFps;
-                res.P1Fps = p1Fps;
-                res.AvgFrameMs = avgMs;
-                res.CpuScore = cpuScore;
-                res.ProcCount = procCount;
-                res.FreeRamBytes = availRam;
+                    BenchResult res = new BenchResult();
+                    res.Label = label;
+                    res.Timestamp = DateTime.Now.ToString("dd/MM HH:mm");
+                    res.DurationSec = renderSec;
+                    res.AvgFps = avgFps;
+                    res.P1Fps = p1Fps;
+                    res.AvgFrameMs = avgMs;
+                    res.CpuScore = cpuScore;
+                    res.ProcCount = procCount;
+                    res.FreeRamBytes = availRam;
 
-                if (isBefore)
-                {
-                    res.SaveAsBefore();
-                    log("✔ Línea base ANTES guardada en disco (puedes reiniciar la PC sin perderla).");
-                }
-
-                log(string.Format("✔ Resultado [{0}]: {1:0.0} FPS prom | P1: {2:0.0} FPS | Frametime: {3:0.00} ms | CPU: {4} pts",
-                    label, res.AvgFps, res.P1Fps, res.AvgFrameMs, res.CpuScore));
-
-                BeginInvoke((Action)delegate
-                {
                     if (isBefore)
                     {
-                        resBefore = res;
-                        lblBeforeStats.Text = string.Format("1 · LÍNEA BASE GUARDADA ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
-                            res.Timestamp, res.DurationSec, res.AvgFps, res.P1Fps, res.CpuScore, res.ProcCount, U.Fmt(res.FreeRamBytes));
-                        lblBeforeStats.ForeColor = Ui.Txt;
+                        res.SaveAsBefore();
+                        log("✔ Línea base ANTES guardada en disco (puedes reiniciar la PC sin perderla).");
                     }
-                    else
+
+                    log(string.Format("✔ Resultado [{0}]: {1:0.0} FPS prom | P1: {2:0.0} FPS | Frametime: {3:0.00} ms | CPU: {4} pts",
+                        label, res.AvgFps, res.P1Fps, res.AvgFrameMs, res.CpuScore));
+
+                    BeginInvoke((Action)delegate
                     {
-                        resAfter = res;
-                        lblAfterStats.Text = string.Format("2 · POST-OPTIMIZACIÓN ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
-                            res.Timestamp, res.DurationSec, res.AvgFps, res.P1Fps, res.CpuScore, res.ProcCount, U.Fmt(res.FreeRamBytes));
-                        lblAfterStats.ForeColor = Color.FromArgb(90, 210, 140);
-                    }
-                    UpdateBenchComparison();
-                });
+                        if (isBefore)
+                        {
+                            resBefore = res;
+                            lblBeforeStats.Text = string.Format("1 · LÍNEA BASE GUARDADA ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
+                                res.Timestamp, res.DurationSec, res.AvgFps, res.P1Fps, res.CpuScore, res.ProcCount, U.Fmt(res.FreeRamBytes));
+                            lblBeforeStats.ForeColor = Ui.Txt;
+                        }
+                        else
+                        {
+                            resAfter = res;
+                            lblAfterStats.Text = string.Format("2 · POST-OPTIMIZACIÓN ({0} · {1}s)\nFPS Promedio: {2:0.0} FPS   |   1% Low (P1): {3:0.0} FPS\nCPU Score: {4} pts   |   Procesos: {5}   |   RAM Disp: {6}",
+                                res.Timestamp, res.DurationSec, res.AvgFps, res.P1Fps, res.CpuScore, res.ProcCount, U.Fmt(res.FreeRamBytes));
+                            lblAfterStats.ForeColor = Color.FromArgb(90, 210, 140);
+                        }
+                        UpdateBenchComparison();
+                    });
+                }
+                finally
+                {
+                    benchPhase = 0;
+                    benchRunning = false;
+                    DisposeBenchGdi();
+                    try { BeginInvoke((Action)delegate { if (!IsDisposed) { benchCanvas.Invalidate(); RefreshButtons(); } }); } catch { }
+                }
             }, null);
         }
 
@@ -2975,6 +4276,86 @@ namespace ApexWin
                 warnDur
             );
             lblDiffStats.ForeColor = diffFpsPct >= 0 ? Color.FromArgb(90, 225, 145) : Ui.Warn;
+        }
+
+        // ------------------------------------------------------------------
+        //  PÁGINA 5: Auditoría Real de Cuellos de Botella de Hardware
+        // ------------------------------------------------------------------
+        Control BuildPage5()
+        {
+            TableLayoutPanel g = Ui.Grid(
+                new RowStyle(SizeType.Absolute, 44),
+                new RowStyle(SizeType.Percent, 100),
+                new RowStyle(SizeType.Absolute, 52)
+            );
+
+            Label d = Ui.Lbl("Diagnóstico físico y de sistema: detecta fallas reales de configuración que limitan tus FPS (RAM sin XMP/DOCP, Single Channel, monitor clavado a 60Hz, plan de energía o HVCI activo).", 9.5f, Ui.Muted, false);
+            d.Dock = DockStyle.Fill; d.TextAlign = ContentAlignment.MiddleLeft;
+            g.Controls.Add(d, 0, 0);
+
+            auditPanel = new FlowLayoutPanel();
+            auditPanel.Dock = DockStyle.Fill;
+            auditPanel.FlowDirection = FlowDirection.TopDown;
+            auditPanel.WrapContents = false;
+            auditPanel.AutoScroll = true;
+            auditPanel.BackColor = Ui.Panel;
+            auditPanel.Margin = new Padding(0, 6, 0, 0);
+            auditPanel.Padding = new Padding(10);
+            g.Controls.Add(auditPanel, 0, 1);
+
+            FlowLayoutPanel row = Ui.Row();
+            btnReAudit = Ui.Btn("Volver a analizar Hardware", Ui.Accent, 230);
+            btnReAudit.Click += delegate { RunAuditAsync(); };
+            row.Controls.Add(btnReAudit);
+            g.Controls.Add(row, 0, 2);
+
+            return g;
+        }
+
+        void RunAuditAsync()
+        {
+            audited = true;
+            auditPanel.Controls.Clear();
+            Label loading = Ui.Lbl("Analizando memorias físicas, frecuencia de monitor, plan de energía y kernel...", 10f, Ui.Muted, true);
+            loading.AutoSize = true;
+            auditPanel.Controls.Add(loading);
+
+            Thread t = new Thread(delegate()
+            {
+                List<AuditItem> items = Hw.RunHardwareAudit(hw);
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        auditPanel.Controls.Clear();
+                        foreach (AuditItem it in items)
+                        {
+                            Panel card = new Panel();
+                            card.Width = Math.Max(700, auditPanel.ClientSize.Width - 40);
+                            card.Height = 92;
+                            card.BackColor = Ui.Card;
+                            card.Margin = new Padding(0, 0, 0, 10);
+                            card.Padding = new Padding(12, 8, 12, 8);
+
+                            Label lTitle = Ui.Lbl(it.Title + "   —   " + it.Status, 10f, it.IsWarning ? Ui.Warn : Color.FromArgb(90, 220, 145), true);
+                            lTitle.UseMnemonic = false;
+                            lTitle.Dock = DockStyle.Top;
+                            lTitle.Height = 24;
+
+                            Label lDet = Ui.Lbl(it.Detail, 9f, Ui.Txt, false);
+                            lDet.UseMnemonic = false;
+                            lDet.Dock = DockStyle.Fill;
+
+                            card.Controls.Add(lDet);
+                            card.Controls.Add(lTitle);
+                            auditPanel.Controls.Add(card);
+                        }
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
     }
 
